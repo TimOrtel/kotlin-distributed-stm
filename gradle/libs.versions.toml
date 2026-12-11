@@ -7,12 +7,16 @@ kotlin = "2.4.21"
 kotlinxDatetime = "0.8.0"
 kotlinxSerializationJSON = "1.11.0"
 kotlinxCoroutines = "1.10.2"
+ratis = "3.3.1"
 
 [libraries]
 kotlinGradlePlugin = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
 kotlinxDatetime = { module = "org.jetbrains.kotlinx:kotlinx-datetime", version.ref = "kotlinxDatetime" }
 kotlinxSerialization = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinxSerializationJSON" }
 kotlinxCoroutines = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinxCoroutines" }
+ratisServer = { module = "org.apache.ratis:ratis-server", version.ref = "ratis" }
+ratisGrpc = { module = "org.apache.ratis:ratis-grpc", version.ref = "ratis" }
+ratisMetricsDefault = { module = "org.apache.ratis:ratis-metrics-default", version.ref = "ratis" }
 
 # Libraries can be bundled together for easier import
 [bundles]
