@@ -1,10 +1,27 @@
 package io.github.timortel.stm.raft
 
-interface RaftServer {
-    val id: RaftPeerId
-    val group: RaftGroup
+import io.github.timortel.stm.Stm
+import io.github.timortel.stm.StmEngine
+import io.github.timortel.stm.StmEngineImpl
+import java.util.UUID
 
-    suspend fun start()
+abstract class RaftServer {
+    abstract val id: RaftPeerId
+    abstract val group: RaftGroup
 
-    suspend fun stop()
+    val stmEngine: StmEngine = StmEngineImpl(::forwardCommitToLeader)
+
+    abstract suspend fun start()
+
+    abstract suspend fun stop()
+
+    suspend fun <A> atomically(
+        transactionId: UUID = UUID.randomUUID(),
+        f: Stm.() -> A,
+    ): A = stmEngine.atomically(transactionId, f)
+
+    protected abstract suspend fun forwardCommitToLeader(
+        transactionId: UUID,
+        accessMap: Map<String, TransactionAccessEntry>,
+    ): Boolean
 }
