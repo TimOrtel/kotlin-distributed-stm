@@ -1,14 +1,12 @@
 package io.github.timortel.stm
 
-import io.github.timortel.stm.internal.TVarState
+import io.github.timortel.stm.raft.StmValue
 
 class TInt internal constructor(
-    override val id: String,
+    id: String,
     initialValue: Int = 0,
-) : TVar<Int> {
-    init {
-        require(id.isNotBlank()) { "TInt id must not be blank" }
-    }
+) : BasicTVar<Int>(id = id, initialValue = initialValue) {
+    override val toStmValue: (Int) -> StmValue = StmValue::IntValue
 
-    internal val state: TVarState<Int> = TVarState(initialValue)
+    override val fromStmValue: (StmValue) -> Int = { (it as StmValue.IntValue).value }
 }

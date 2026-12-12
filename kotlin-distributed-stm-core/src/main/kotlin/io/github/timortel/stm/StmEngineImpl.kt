@@ -8,6 +8,7 @@ import io.github.timortel.stm.internal.state
 import io.github.timortel.stm.raft.StmValue
 import io.github.timortel.stm.raft.TransactionAccessEntry
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.KSerializer
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
@@ -47,7 +48,7 @@ internal class StmEngineImpl(
                     ?: error("Unknown TVar '$varId' for transaction $transactionId")
                 val initialValue = entry.initialValue
                     ?: error("Missing initial value for TVar '$varId' for transaction $transactionId")
-                if (tvar.state._value != initialValue.toAny()) {
+                if (tvar.state._value != (tvar as TVar<Any?>).fromStmValue(initialValue)) {
                     return false
                 }
                 ValidatedCommitEntry(varId = varId, existingVar = tvar, entry = entry)
@@ -58,14 +59,15 @@ internal class StmEngineImpl(
         validated.forEach { (varId, existingVar, entry) ->
             if (entry.isCreation) {
                 val newValue = entry.newValue!!
-                val createdVar = pendingCreated?.get(varId) ?: createTVar(varId, newValue)
-                (createdVar.state as TVarState<Any?>).applyWrite(newValue.toAny())
+                val createdVar = (pendingCreated?.get(varId) ?: createTVar(varId, newValue)) as TVar<Any?>
+                createdVar.state.applyWrite(createdVar.fromStmValue(newValue))
                 val existing = tVars.putIfAbsent(createdVar.id, createdVar)
                 require(existing == null) { "TVar with id '${createdVar.id}' already exists" }
             } else {
                 val newValue = entry.newValue
                 if (newValue != null) {
-                    (existingVar!!.state as TVarState<Any?>).applyWrite(newValue.toAny())
+                    val tvar = existingVar as TVar<Any?>
+                    tvar.state.applyWrite(tvar.fromStmValue(newValue))
                 }
             }
         }
@@ -74,25 +76,47 @@ internal class StmEngineImpl(
     }
 
     private fun createTVar(id: String, initialValue: StmValue): TVar<*> = when (initialValue) {
+        is StmValue.ByteValue -> TByte(id = id, initialValue = initialValue.value)
+        is StmValue.ShortValue -> TShort(id = id, initialValue = initialValue.value)
         is StmValue.IntValue -> TInt(id = id, initialValue = initialValue.value)
+        is StmValue.LongValue -> TLong(id = id, initialValue = initialValue.value)
+        is StmValue.FloatValue -> TFloat(id = id, initialValue = initialValue.value)
+        is StmValue.DoubleValue -> TDouble(id = id, initialValue = initialValue.value)
+        is StmValue.BooleanValue -> TBoolean(id = id, initialValue = initialValue.value)
+        is StmValue.CharValue -> TChar(id = id, initialValue = initialValue.value)
+        is StmValue.StringValue -> TString(id = id, initialValue = initialValue.value)
+        is StmValue.SerializedValue -> TSerializedPlaceholder(id = id, initialValue = initialValue)
     }
 
     private class Entry<A>(
-        var initialVal: A,
-        var newVal: Any?,
+        var initialVal: Value<A>,
+        var newVal: Value<A>,
+        val toStmValue: (A) -> StmValue
     ) {
-        fun isWrite(): Boolean = newVal !== NoChange
-
         fun update(a: A) {
-            newVal = a
+            newVal = Value.Change(a)
         }
 
-        @Suppress("UNCHECKED_CAST")
-        fun read(): A = if (newVal === NoChange) initialVal else newVal as A
+        fun read(): Value<A> = when (val current = newVal) {
+            is Value.Change -> current
+            is Value.NoChange -> initialVal
+            is Value.NotPresent -> current
+        }
 
-        companion object {
-            val NotPresent = Any()
-            val NoChange = Any()
+        fun getInitialStmValue(): StmValue = when (val v = initialVal) {
+            is Value.Change -> toStmValue(v.value)
+            else -> throw IllegalStateException("Unknown initial value: $v")
+        }
+
+        fun getUpdatedStmValue(): StmValue = when (val v = newVal) {
+            is Value.Change -> toStmValue(v.value)
+            else -> throw IllegalStateException("Unknown initial value: $v")
+        }
+
+        sealed interface Value<A> {
+            class NoChange<A> : Value<A>
+            class NotPresent<A> : Value<A>
+            data class Change<A>(val value: A) : Value<A>
         }
     }
 
@@ -100,48 +124,102 @@ internal class StmEngineImpl(
         private val parent: StmFrame? = null,
     ) : Stm {
 
-        val accessMap = HashMap<TVar<Any?>, Entry<Any?>>()
+        val accessMap = HashMap<TVar<Any?>, Entry<*>>()
 
-        private fun readVar(v: TVar<Any?>): Any? =
-            accessMap[v]?.read() ?: parent?.readVar(v) ?: Entry.NotPresent
+        @Suppress("UNCHECKED_CAST")
+        private fun <T> readVar(v: TVar<T>): Entry.Value<T> =
+            (accessMap[v as TVar<Any?>]?.read() ?: parent?.readVar(v) ?: Entry.Value.NotPresent()) as Entry.Value<T>
 
         private fun hasLocalTVar(id: String): Boolean =
             accessMap.keys.any { it.id == id } || (parent?.hasLocalTVar(id) == true)
 
         @Suppress("UNCHECKED_CAST")
-        override fun newTInt(id: String, initialValue: Int): TInt {
-            val tInt = TInt(id = id, initialValue = initialValue)
-            require(tVars[id] == null) {
-                "TVar with id '$id' already exists"
+        private fun <T, V : TVar<T>> registerNewTVar(tVar: V, initialValue: T): V {
+            require(tVars[tVar.id] == null) {
+                "TVar with id '${tVar.id}' already exists"
             }
-            require(!hasLocalTVar(id)) {
-                "TVar with id '$id' already exists in this transaction"
+            require(!hasLocalTVar(tVar.id)) {
+                "TVar with id '${tVar.id}' already exists in this transaction"
             }
-            accessMap[tInt as TVar<Any?>] = Entry(Entry.NotPresent, initialValue)
-            return tInt
+            accessMap[tVar as TVar<Any?>] = Entry(
+                initialVal = Entry.Value.NotPresent(),
+                newVal = Entry.Value.Change(initialValue),
+                toStmValue = tVar.toStmValue,
+            )
+            return tVar
         }
+
+        override fun newTByte(id: String, initialValue: Byte): TByte =
+            registerNewTVar(TByte(id = id, initialValue = initialValue), initialValue)
+
+        override fun newTShort(id: String, initialValue: Short): TShort =
+            registerNewTVar(TShort(id = id, initialValue = initialValue), initialValue)
+
+        override fun newTInt(id: String, initialValue: Int): TInt =
+            registerNewTVar(TInt(id = id, initialValue = initialValue), initialValue)
+
+        override fun newTLong(id: String, initialValue: Long): TLong =
+            registerNewTVar(TLong(id = id, initialValue = initialValue), initialValue)
+
+        override fun newTFloat(id: String, initialValue: Float): TFloat =
+            registerNewTVar(TFloat(id = id, initialValue = initialValue), initialValue)
+
+        override fun newTDouble(id: String, initialValue: Double): TDouble =
+            registerNewTVar(TDouble(id = id, initialValue = initialValue), initialValue)
+
+        override fun newTBoolean(id: String, initialValue: Boolean): TBoolean =
+            registerNewTVar(TBoolean(id = id, initialValue = initialValue), initialValue)
+
+        override fun newTChar(id: String, initialValue: Char): TChar =
+            registerNewTVar(TChar(id = id, initialValue = initialValue), initialValue)
+
+        override fun newTString(id: String, initialValue: String): TString =
+            registerNewTVar(TString(id = id, initialValue = initialValue), initialValue)
+
+        override fun <T> newTSerializable(
+            id: String,
+            initialValue: T,
+            serializer: KSerializer<T>,
+        ): TSerializable<T> = registerNewTVar(
+            TSerializable(id = id, initialValue = initialValue, serializer = serializer),
+            initialValue,
+        )
 
         @Suppress("UNCHECKED_CAST")
         override fun <T> TVar<T>.read(): T {
             val tvar = this as TVar<Any?>
             return when (val r = readVar(tvar)) {
-                Entry.NotPresent -> tvar.state.readI().also { accessMap[tvar] = Entry(it, Entry.NoChange) } as T
-                else -> r as T
+                is Entry.Value.NotPresent -> tvar.state.readI().also {
+                    accessMap[tvar] = Entry(
+                        initialVal = Entry.Value.Change(it),
+                        newVal = Entry.Value.NoChange(),
+                        toStmValue = toStmValue
+                    )
+                } as T
+
+                is Entry.Value.Change -> r.value as T
+                is Entry.Value.NoChange -> error("Unexpected NoChange value when reading TVar '${tvar.id}'")
             }
         }
 
         @Suppress("UNCHECKED_CAST")
         override fun <T> TVar<T>.write(value: T) {
             val tvar = this as TVar<Any?>
-            accessMap[tvar]?.update(value) ?: tvar.state.readI().let { accessMap[tvar] = Entry(it, value) }
+            (accessMap[tvar] as? Entry<T>)?.update(value) ?: tvar.state.readI().let {
+                accessMap[tvar] = Entry(
+                    initialVal = Entry.Value.Change(it),
+                    newVal = Entry.Value.Change(value),
+                    toStmValue = toStmValue
+                )
+            }
         }
 
         fun validate(): Boolean =
             accessMap.all { (tv, entry) ->
-                if (entry.initialVal === Entry.NotPresent) {
-                    tVars[tv.id] == null
-                } else {
-                    tv.state._value === entry.initialVal
+                when (val initial = entry.initialVal) {
+                    is Entry.Value.NotPresent -> tVars[tv.id] == null
+                    is Entry.Value.Change -> tv.state._value === initial.value
+                    is Entry.Value.NoChange -> error("Unexpected NoChange initial value for TVar '${tv.id}'")
                 }
             }
     }
@@ -165,16 +243,19 @@ internal class StmEngineImpl(
                         }
                     }
                 } catch (_: RetryException) {
-                    val committedReads = frame.accessMap.filter { (_, entry) -> entry.initialVal !== Entry.NotPresent }
+                    val committedReads = frame.accessMap.mapNotNull { (tv, entry) ->
+                        val initial = entry.initialVal
+                        if (initial is Entry.Value.Change) tv to initial.value else null
+                    }
                     if (committedReads.isEmpty()) throw BlockedIndefinitely()
 
                     val registered = mutableListOf<TVar<Any?>>()
-                    suspendCancellableCoroutine<Unit> susp@{ k ->
+                    suspendCancellableCoroutine susp@{ k ->
                         cont.set(k)
 
                         committedReads
-                            .forEach { (tv, entry) ->
-                                if (tv.state.registerWaiting(this, entry.initialVal)) registered.add(tv)
+                            .forEach { (tv, initialValue) ->
+                                if (tv.state.registerWaiting(this, initialValue)) registered.add(tv)
                                 else return@susp
                             }
                     }
@@ -185,16 +266,25 @@ internal class StmEngineImpl(
             }
         }
 
-        private suspend fun proposeToLeader(accessMap: Map<TVar<Any?>, Entry<Any?>>): Boolean {
+        private suspend fun proposeToLeader(accessMap: Map<TVar<Any?>, Entry<*>>): Boolean {
             val createdTVars = mutableMapOf<String, TVar<*>>()
             val serializableAccessMap = accessMap.entries.associate { (tv, entry) ->
-                val isCreation = entry.initialVal === Entry.NotPresent
-                if (isCreation) {
-                    createdTVars[tv.id] = tv
+                val initialValue = when (entry.initialVal) {
+                    is Entry.Value.NotPresent -> {
+                        createdTVars[tv.id] = tv
+                        null
+                    }
+
+                    is Entry.Value.Change -> entry.getInitialStmValue()
+                    is Entry.Value.NoChange -> error("Unexpected NoChange initial value for TVar '${tv.id}'")
+                }
+                val newValue = when (entry.newVal) {
+                    is Entry.Value.Change -> entry.getUpdatedStmValue()
+                    is Entry.Value.NoChange, is Entry.Value.NotPresent -> null
                 }
                 tv.id to TransactionAccessEntry(
-                    initialValue = if (isCreation) null else StmValue.fromAny(entry.initialVal),
-                    newValue = if (entry.isWrite()) StmValue.fromAny(entry.newVal) else null,
+                    initialValue = initialValue,
+                    newValue = newValue,
                 )
             }
 

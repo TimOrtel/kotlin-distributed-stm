@@ -1,6 +1,6 @@
 package io.github.timortel.stm.internal
 
-import io.github.timortel.stm.TInt
+import io.github.timortel.stm.BasicTVar
 import io.github.timortel.stm.TVar
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.Continuation
@@ -60,7 +60,7 @@ internal class TVarState<A>(initialValue: A) {
 @Suppress("UNCHECKED_CAST")
 internal val <T> TVar<T>.state: TVarState<T>
     get() = when (this) {
-        is TInt -> state as TVarState<T>
+        is BasicTVar<T> -> state
         else -> error("Unsupported TVar implementation: ${this::class}")
     }
 

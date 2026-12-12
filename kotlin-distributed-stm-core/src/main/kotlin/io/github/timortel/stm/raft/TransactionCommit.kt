@@ -8,18 +8,42 @@ import kotlinx.serialization.protobuf.ProtoBuf
 
 @Serializable
 sealed interface StmValue {
-    fun toAny(): Any?
+    @Serializable
+    data class ByteValue(val value: Byte) : StmValue
 
     @Serializable
-    data class IntValue(val value: Int) : StmValue {
-        override fun toAny(): Int = value
-    }
+    data class ShortValue(val value: Short) : StmValue
 
-    companion object {
-        fun fromAny(value: Any?): StmValue = when (value) {
-            is Int -> IntValue(value)
-            else -> throw IllegalArgumentException("Unsupported STM value type: ${value?.let { it::class }}")
+    @Serializable
+    data class IntValue(val value: Int) : StmValue
+
+    @Serializable
+    data class LongValue(val value: Long) : StmValue
+
+    @Serializable
+    data class FloatValue(val value: Float) : StmValue
+
+    @Serializable
+    data class DoubleValue(val value: Double) : StmValue
+
+    @Serializable
+    data class BooleanValue(val value: Boolean) : StmValue
+
+    @Serializable
+    data class CharValue(val value: Char) : StmValue
+
+    @Serializable
+    data class StringValue(val value: String) : StmValue
+
+    @Serializable
+    data class SerializedValue(val bytes: ByteArray) : StmValue {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is SerializedValue) return false
+            return bytes.contentEquals(other.bytes)
         }
+
+        override fun hashCode(): Int = bytes.contentHashCode()
     }
 }
 

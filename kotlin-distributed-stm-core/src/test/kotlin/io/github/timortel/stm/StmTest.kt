@@ -20,6 +20,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.Serializable
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -32,6 +33,13 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class StmTest {
+
+    @Serializable
+    private data class AccountState(
+        val owner: String,
+        val balance: Int,
+        val tags: List<String> = emptyList(),
+    )
 
     private class TestRaftServer(
         override val id: RaftPeerId = RaftPeerId("n1"),
@@ -219,15 +227,196 @@ class StmTest {
         val original = TransactionCommit(
             transactionId = UUID.randomUUID().toString(),
             accessMap = mapOf(
-                "created" to TransactionAccessEntry(initialValue = null, newValue = StmValue.IntValue(10)),
+                "byte" to TransactionAccessEntry(StmValue.ByteValue(1), StmValue.ByteValue(2)),
+                "short" to TransactionAccessEntry(StmValue.ShortValue(3), StmValue.ShortValue(4)),
+                "int" to TransactionAccessEntry(StmValue.IntValue(1), StmValue.IntValue(2)),
+                "long" to TransactionAccessEntry(StmValue.LongValue(100L), StmValue.LongValue(200L)),
+                "float" to TransactionAccessEntry(StmValue.FloatValue(1.5f), StmValue.FloatValue(2.5f)),
+                "double" to TransactionAccessEntry(StmValue.DoubleValue(3.25), StmValue.DoubleValue(4.75)),
+                "boolean" to TransactionAccessEntry(StmValue.BooleanValue(false), StmValue.BooleanValue(true)),
+                "char" to TransactionAccessEntry(StmValue.CharValue('a'), StmValue.CharValue('z')),
+                "string-created" to TransactionAccessEntry(initialValue = null, newValue = StmValue.StringValue("hello")),
+                "serialized" to TransactionAccessEntry(
+                    initialValue = StmValue.SerializedValue(byteArrayOf(1, 2, 3)),
+                    newValue = StmValue.SerializedValue(byteArrayOf(4, 5, 6)),
+                ),
                 "read-only" to TransactionAccessEntry(StmValue.IntValue(42)),
-                "read-write" to TransactionAccessEntry(StmValue.IntValue(1), StmValue.IntValue(2)),
             ),
         )
 
         val decoded = TransactionCommit.decodeFromByteArray(original.encodeToByteArray())
         assertEquals(original, decoded)
     }
+
+    @Test
+    fun `TSerializable creates, updates, replicates, and detects conflicts using supplied serializer`() =
+        withTestServer { server ->
+            val explicitAccount = server.atomically {
+                val created = newTSerializable(
+                    id = "account-explicit",
+                    initialValue = AccountState(owner = "Alice", balance = 100),
+                    serializer = AccountState.serializer(),
+                )
+                created.write(created.read().copy(balance = 150, tags = listOf("vip")))
+                created
+            }
+            val reifiedAccount = server.atomically {
+                newTSerializable("account-reified", AccountState(owner = "Bob", balance = 50))
+            }
+
+            assertEquals(
+                AccountState(owner = "Alice", balance = 150, tags = listOf("vip")),
+                server.atomically { explicitAccount.read() },
+            )
+            assertEquals(
+                AccountState(owner = "Bob", balance = 50),
+                server.atomically { reifiedAccount.read() },
+            )
+
+            // Update and conflict detection on proposer
+            server.atomically {
+                val current = explicitAccount.read()
+                explicitAccount.write(current.copy(balance = current.balance + 25))
+            }
+            assertEquals(175, server.atomically { explicitAccount.read().balance })
+
+            val staleEntry = explicitAccount.toStmValue(AccountState(owner = "Alice", balance = 150, tags = listOf("vip")))
+            val updatedEntry = explicitAccount.toStmValue(AccountState(owner = "Alice", balance = 999))
+            assertFalse(
+                server.forwardCommitToLeader(
+                    transactionId = UUID.randomUUID(),
+                    accessMap = mapOf(
+                        "account-explicit" to TransactionAccessEntry(staleEntry, updatedEntry),
+                    ),
+                ),
+            )
+            assertEquals(175, server.atomically { explicitAccount.read().balance })
+
+            // Replicate SerializedValue commits onto a follower without local KSerializer
+            val replica = TestRaftServer()
+            replica.start()
+            try {
+                val initialWire = explicitAccount.toStmValue(AccountState(owner = "Alice", balance = 100))
+                val nextWire = explicitAccount.toStmValue(AccountState(owner = "Alice", balance = 200))
+                assertTrue(
+                    replica.forwardCommitToLeader(
+                        transactionId = UUID.randomUUID(),
+                        accessMap = mapOf(
+                            "account-explicit" to TransactionAccessEntry(null, initialWire),
+                        ),
+                    ),
+                )
+                assertFalse(
+                    replica.forwardCommitToLeader(
+                        transactionId = UUID.randomUUID(),
+                        accessMap = mapOf(
+                            "account-explicit" to TransactionAccessEntry(staleEntry, nextWire),
+                        ),
+                    ),
+                )
+                assertTrue(
+                    replica.forwardCommitToLeader(
+                        transactionId = UUID.randomUUID(),
+                        accessMap = mapOf(
+                            "account-explicit" to TransactionAccessEntry(initialWire, nextWire),
+                        ),
+                    ),
+                )
+            } finally {
+                replica.stop()
+            }
+        }
+
+    @Test
+    fun `basic TVar types support creation with defaults, reading, writing, and replication`() =
+        withTestServer { server ->
+            val vars = server.atomically {
+                val b = newTByte("b")
+                val s = newTShort("s")
+                val i = newTInt("i")
+                val l = newTLong("l")
+                val f = newTFloat("f")
+                val d = newTDouble("d")
+                val bool = newTBoolean("bool")
+                val c = newTChar("c")
+                val str = newTString("str")
+
+                assertEquals(0.toByte(), b.read())
+                assertEquals(0.toShort(), s.read())
+                assertEquals(0, i.read())
+                assertEquals(0L, l.read())
+                assertEquals(0f, f.read())
+                assertEquals(0.0, d.read())
+                assertEquals(false, bool.read())
+                assertEquals('\u0000', c.read())
+                assertEquals("", str.read())
+
+                b.write(7)
+                s.write(12)
+                i.write(42)
+                l.write(999_999_999_999L)
+                f.write(1.25f)
+                d.write(3.5)
+                bool.write(true)
+                c.write('K')
+                str.write("distributed")
+
+                listOf(b, s, i, l, f, d, bool, c, str)
+            }
+
+            server.atomically {
+                assertEquals(7.toByte(), (vars[0] as TByte).read())
+                assertEquals(12.toShort(), (vars[1] as TShort).read())
+                assertEquals(42, (vars[2] as TInt).read())
+                assertEquals(999_999_999_999L, (vars[3] as TLong).read())
+                assertEquals(1.25f, (vars[4] as TFloat).read())
+                assertEquals(3.5, (vars[5] as TDouble).read())
+                assertEquals(true, (vars[6] as TBoolean).read())
+                assertEquals('K', (vars[7] as TChar).read())
+                assertEquals("distributed", (vars[8] as TString).read())
+            }
+
+            // Verify replicated creation + update directly via applyCommit on a replica server
+            val replica = TestRaftServer()
+            replica.start()
+            try {
+                assertTrue(
+                    replica.forwardCommitToLeader(
+                        transactionId = UUID.randomUUID(),
+                        accessMap = mapOf(
+                            "rb" to TransactionAccessEntry(null, StmValue.ByteValue(1)),
+                            "rs" to TransactionAccessEntry(null, StmValue.ShortValue(2)),
+                            "ri" to TransactionAccessEntry(null, StmValue.IntValue(3)),
+                            "rl" to TransactionAccessEntry(null, StmValue.LongValue(4L)),
+                            "rf" to TransactionAccessEntry(null, StmValue.FloatValue(5.5f)),
+                            "rd" to TransactionAccessEntry(null, StmValue.DoubleValue(6.5)),
+                            "rbool" to TransactionAccessEntry(null, StmValue.BooleanValue(true)),
+                            "rc" to TransactionAccessEntry(null, StmValue.CharValue('X')),
+                            "rstr" to TransactionAccessEntry(null, StmValue.StringValue("ok")),
+                        ),
+                    ),
+                )
+                assertFalse(
+                    replica.forwardCommitToLeader(
+                        transactionId = UUID.randomUUID(),
+                        accessMap = mapOf(
+                            "rstr" to TransactionAccessEntry(StmValue.StringValue("wrong"), StmValue.StringValue("fail")),
+                        ),
+                    ),
+                )
+                assertTrue(
+                    replica.forwardCommitToLeader(
+                        transactionId = UUID.randomUUID(),
+                        accessMap = mapOf(
+                            "rstr" to TransactionAccessEntry(StmValue.StringValue("ok"), StmValue.StringValue("updated")),
+                            "rbool" to TransactionAccessEntry(StmValue.BooleanValue(true), StmValue.BooleanValue(false)),
+                        ),
+                    ),
+                )
+            } finally {
+                replica.stop()
+            }
+        }
 
     @Test
     fun `applyCommit creates TVars, updates on matching initial values, and aborts atomically on conflict`() =
