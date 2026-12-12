@@ -322,6 +322,10 @@ class StmTest {
                         ),
                     ),
                 )
+                val boundReplicaVar = replica.atomically {
+                    getTSerializable<AccountState>("account-explicit")!!
+                }
+                assertEquals(200, replica.atomically { boundReplicaVar.read().balance })
             } finally {
                 replica.stop()
             }

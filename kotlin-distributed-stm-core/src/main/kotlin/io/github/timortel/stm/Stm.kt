@@ -28,16 +28,39 @@ interface Stm {
         serializer: KSerializer<T>,
     ): TSerializable<T>
 
+    fun getTByte(id: String): TByte?
+
+    fun getTShort(id: String): TShort?
+
+    fun getTInt(id: String): TInt?
+
+    fun getTLong(id: String): TLong?
+
+    fun getTFloat(id: String): TFloat?
+
+    fun getTDouble(id: String): TDouble?
+
+    fun getTBoolean(id: String): TBoolean?
+
+    fun getTChar(id: String): TChar?
+
+    fun getTString(id: String): TString?
+
+    fun <T> getTSerializable(
+        id: String,
+        serializer: KSerializer<T>,
+    ): TSerializable<T>?
+
     fun <T> TVar<T>.read(): T
 
     fun <T> TVar<T>.write(value: T)
-
-    fun <T> TVar<T>.modify(block: (T) -> T) = write(block(read()))
-
-    fun <T> TVar<T>.swap(value: T) = read().also { write(value) }
 }
 
 inline fun <reified T> Stm.newTSerializable(
     id: String,
     initialValue: T,
 ): TSerializable<T> = newTSerializable(id = id, initialValue = initialValue, serializer = serializer())
+
+inline fun <reified T> Stm.getTSerializable(
+    id: String,
+): TSerializable<T>? = getTSerializable(id = id, serializer = serializer())

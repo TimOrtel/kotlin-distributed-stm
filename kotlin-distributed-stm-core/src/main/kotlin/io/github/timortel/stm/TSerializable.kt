@@ -4,6 +4,7 @@ import io.github.timortel.stm.raft.StmValue
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.protobuf.ProtoBuf
+import java.util.concurrent.atomic.AtomicReference
 
 class TSerializable<T> internal constructor(
     id: String,
@@ -25,17 +26,59 @@ class TSerializable<T> internal constructor(
 }
 
 /**
- * Replica-side representation for a [TSerializable] created on another node when no [KSerializer] is locally present.
+ * Replica-side representation for a [TSerializable] created on another node before a local [KSerializer] is supplied.
  */
 internal class TSerializedPlaceholder(
     id: String,
     initialValue: StmValue.SerializedValue,
 ) : BasicTVar<StmValue.SerializedValue>(id = id, initialValue = initialValue) {
+    private val typedRef = AtomicReference<TSerializable<*>?>(null)
+
     override val toStmValue: (StmValue.SerializedValue) -> StmValue = { it }
 
     override val fromStmValue: (StmValue) -> StmValue.SerializedValue = { stmValue ->
         requireNotNull(stmValue as? StmValue.SerializedValue) {
             "Expected SerializedValue for replicated TVar '$id', got ${stmValue::class}"
+        }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    @Suppress("UNCHECKED_CAST")
+    fun <T> getOrCreateTyped(serializer: KSerializer<T>): TSerializable<T> {
+        typedRef.get()?.let { existing ->
+            require(existing.serializer.descriptor == serializer.descriptor) {
+                "TVar '$id' serializer mismatch"
+            }
+            return existing as TSerializable<T>
+        }
+
+        val currentBytes = state.readI()
+        val created = TSerializable(
+            id = id,
+            initialValue = ProtoBuf.decodeFromByteArray(serializer, currentBytes.bytes),
+            serializer = serializer,
+        )
+        if (typedRef.compareAndSet(null, created)) {
+            val latestBytes = state.readI()
+            if (latestBytes != currentBytes) {
+                created.state.applyWrite(ProtoBuf.decodeFromByteArray(serializer, latestBytes.bytes))
+            }
+            return created
+        }
+
+        val winner = typedRef.get()!!
+        require(winner.serializer.descriptor == serializer.descriptor) {
+            "TVar '$id' serializer mismatch"
+        }
+        return winner as TSerializable<T>
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun onApplySerializedWrite(stmValue: StmValue.SerializedValue) {
+        state.applyWrite(stmValue)
+        val bound = typedRef.get() as? TSerializable<Any?>
+        if (bound != null) {
+            bound.state.applyWrite(bound.fromStmValue(stmValue))
         }
     }
 }

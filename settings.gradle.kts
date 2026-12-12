@@ -20,5 +20,6 @@ plugins {
 // Learn more about structuring projects with Gradle - https://docs.gradle.org/8.7/userguide/multi_project_builds.html
 include(":kotlin-distributed-stm-core")
 include(":kotlin-distributed-stm-apache-ratis")
+include(":kotlin-distributed-stm-integration-test")
 
 rootProject.name = "kotlin-distributed-stm"

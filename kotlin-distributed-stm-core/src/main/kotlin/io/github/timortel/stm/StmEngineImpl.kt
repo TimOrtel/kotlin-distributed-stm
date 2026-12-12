@@ -66,8 +66,15 @@ internal class StmEngineImpl(
             } else {
                 val newValue = entry.newValue
                 if (newValue != null) {
-                    val tvar = existingVar as TVar<Any?>
-                    tvar.state.applyWrite(tvar.fromStmValue(newValue))
+                    if (existingVar is TSerializedPlaceholder) {
+                        val serialized = requireNotNull(newValue as? StmValue.SerializedValue) {
+                            "Expected SerializedValue for replicated TVar '$varId', got ${newValue::class}"
+                        }
+                        existingVar.onApplySerializedWrite(serialized)
+                    } else {
+                        val tvar = existingVar as TVar<Any?>
+                        tvar.state.applyWrite(tvar.fromStmValue(newValue))
+                    }
                 }
             }
         }
@@ -130,8 +137,21 @@ internal class StmEngineImpl(
         private fun <T> readVar(v: TVar<T>): Entry.Value<T> =
             (accessMap[v as TVar<Any?>]?.read() ?: parent?.readVar(v) ?: Entry.Value.NotPresent()) as Entry.Value<T>
 
-        private fun hasLocalTVar(id: String): Boolean =
-            accessMap.keys.any { it.id == id } || (parent?.hasLocalTVar(id) == true)
+        private fun findLocalTVar(id: String): TVar<*>? =
+            accessMap.keys.find { it.id == id } ?: parent?.findLocalTVar(id)
+
+        private fun hasLocalTVar(id: String): Boolean = findLocalTVar(id) != null
+
+        private inline fun <reified V : TVar<*>> getTVar(id: String): V? {
+            val local = findLocalTVar(id)
+            if (local != null) {
+                require(local is V) { "TVar '$id' is ${local::class.simpleName}, expected ${V::class.simpleName}" }
+                return local
+            }
+            val committed = tVars[id] ?: return null
+            require(committed is V) { "TVar '$id' is ${committed::class.simpleName}, expected ${V::class.simpleName}" }
+            return committed
+        }
 
         @Suppress("UNCHECKED_CAST")
         private fun <T, V : TVar<T>> registerNewTVar(tVar: V, initialValue: T): V {
@@ -184,6 +204,54 @@ internal class StmEngineImpl(
             TSerializable(id = id, initialValue = initialValue, serializer = serializer),
             initialValue,
         )
+
+        override fun getTByte(id: String): TByte? = getTVar(id)
+
+        override fun getTShort(id: String): TShort? = getTVar(id)
+
+        override fun getTInt(id: String): TInt? = getTVar(id)
+
+        override fun getTLong(id: String): TLong? = getTVar(id)
+
+        override fun getTFloat(id: String): TFloat? = getTVar(id)
+
+        override fun getTDouble(id: String): TDouble? = getTVar(id)
+
+        override fun getTBoolean(id: String): TBoolean? = getTVar(id)
+
+        override fun getTChar(id: String): TChar? = getTVar(id)
+
+        override fun getTString(id: String): TString? = getTVar(id)
+
+        @Suppress("UNCHECKED_CAST")
+        override fun <T> getTSerializable(
+            id: String,
+            serializer: KSerializer<T>,
+        ): TSerializable<T>? {
+            val local = findLocalTVar(id)
+            if (local != null) {
+                val typed = requireNotNull(local as? TSerializable<*>) {
+                    "TVar '$id' is ${local::class.simpleName}, expected TSerializable"
+                }
+                require(typed.serializer.descriptor == serializer.descriptor) {
+                    "TVar '$id' serializer mismatch"
+                }
+                return typed as TSerializable<T>
+            }
+            return when (val committed = tVars[id]) {
+                null -> null
+                is TSerializedPlaceholder -> committed.getOrCreateTyped(serializer)
+                is TSerializable<*> -> {
+                    require(committed.serializer.descriptor == serializer.descriptor) {
+                        "TVar '$id' serializer mismatch"
+                    }
+                    committed as TSerializable<T>
+                }
+                else -> throw IllegalArgumentException(
+                    "TVar '$id' is ${committed::class.simpleName}, expected TSerializable",
+                )
+            }
+        }
 
         @Suppress("UNCHECKED_CAST")
         override fun <T> TVar<T>.read(): T {
