@@ -43,11 +43,14 @@ class StmTest {
 
     private class TestRaftServer(
         override val id: RaftPeerId = RaftPeerId("n1"),
-        override val group: RaftGroup = RaftGroup(
+        initialGroup: RaftGroup = RaftGroup(
             id = RaftGroupId.random(),
             peers = listOf(RaftPeer(id, "127.0.0.1", 6000)),
         ),
     ) : RaftServer() {
+        override var group: RaftGroup = initialGroup
+            private set
+
         private data class QueuedCommit(
             val transactionId: UUID,
             val accessMap: Map<String, TransactionAccessEntry>,
@@ -86,6 +89,18 @@ class StmTest {
             workerJob?.cancelAndJoin()
             workerJob = null
             workerScope.cancel()
+        }
+
+        override suspend fun addPeer(peer: RaftPeer) {
+            if (group.peers.any { it.id == peer.id }) return
+            group = group.copy(peers = group.peers + peer)
+        }
+
+        override suspend fun removePeer(peerId: RaftPeerId) {
+            require(group.peers.any { it.id == peerId }) { "Peer $peerId not in group" }
+            val remaining = group.peers.filterNot { it.id == peerId }
+            require(remaining.isNotEmpty()) { "Cannot remove last remaining peer" }
+            group = group.copy(peers = remaining)
         }
 
         public override suspend fun forwardCommitToLeader(

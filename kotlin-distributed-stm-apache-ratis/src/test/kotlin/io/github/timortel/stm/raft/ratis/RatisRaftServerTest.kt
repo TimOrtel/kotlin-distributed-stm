@@ -217,6 +217,34 @@ class RatisRaftServerTest {
     }
 
     @Test
+    fun `rejects removing unknown or last peer`() {
+        runBlocking {
+            val port = findFreePort()
+            val peerId = RaftPeerId("n1")
+            val group = RaftGroup(
+                id = RaftGroupId.random(),
+                peers = listOf(RaftPeer(peerId, "127.0.0.1", port)),
+            )
+            val server = RatisRaftServer(
+                id = peerId,
+                group = group,
+                storageDir = tempDir.resolve(peerId.value),
+            )
+            server.start()
+            try {
+                assertFailsWith<IllegalArgumentException> {
+                    server.removePeer(RaftPeerId("missing"))
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    server.removePeer(peerId)
+                }
+            } finally {
+                server.stop()
+            }
+        }
+    }
+
+    @Test
     fun `rejects server id not present in group`() {
         val peerId = RaftPeerId("n1")
         val group = RaftGroup(

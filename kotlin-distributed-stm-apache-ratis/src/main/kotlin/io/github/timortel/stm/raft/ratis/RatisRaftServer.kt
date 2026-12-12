@@ -14,7 +14,9 @@ import kotlinx.coroutines.withContext
 import org.apache.ratis.client.RaftClient
 import org.apache.ratis.conf.RaftProperties
 import org.apache.ratis.grpc.GrpcConfigKeys
+import org.apache.ratis.proto.RaftProtos
 import org.apache.ratis.protocol.Message
+import org.apache.ratis.protocol.SetConfigurationRequest
 import org.apache.ratis.server.RaftServerConfigKeys
 import org.apache.ratis.statemachine.StateMachine
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString
@@ -29,14 +31,27 @@ import org.apache.ratis.server.RaftServer as ApacheRatisServer
 
 class RatisRaftServer(
     override val id: RaftPeerId,
-    override val group: RaftGroup,
+    group: RaftGroup,
     private val storageDir: Path,
     private val properties: RaftProperties = RaftProperties(),
     private val stateMachine: StateMachine = RatisStateMachine(),
 ) : RaftServer() {
 
-    private val selfPeer: RaftPeer = group.peers.find { it.id == id }
-        ?: throw IllegalArgumentException("Server peer $id is not part of group ${group.id}")
+    private data class CachedClient(
+        val leaderId: RatisPeerId,
+        val group: RatisGroup,
+        val client: RaftClient,
+    )
+
+    private val initialGroup: RaftGroup = group
+
+    private val selfPeer: RaftPeer = initialGroup.peers.find { it.id == id }
+        ?: throw IllegalArgumentException("Server peer $id is not part of group ${initialGroup.id}")
+
+    override val group: RaftGroup
+        get() = ratisServer?.let { server ->
+            runCatching { server.getDivision(ratisGroupId).group.toRaftGroup() }.getOrNull()
+        } ?: initialGroup
 
     init {
         if (stateMachine is RatisStateMachine) {
@@ -47,12 +62,12 @@ class RatisRaftServer(
     private val lifecycleMutex = Mutex()
     private val clientMutex = Mutex()
     private var ratisServer: ApacheRatisServer? = null
-    private var cachedClient: Pair<RatisPeerId, RaftClient>? = null
+    private var cachedClient: CachedClient? = null
 
-    private val ratisGroupId: RatisGroupId = RatisGroupId.valueOf(group.id.value)
-    private val ratisGroup: RatisGroup = RatisGroup.valueOf(
+    private val ratisGroupId: RatisGroupId = RatisGroupId.valueOf(initialGroup.id.value)
+    private val initialRatisGroup: RatisGroup = RatisGroup.valueOf(
         ratisGroupId,
-        group.peers.map { it.toRatisPeer() },
+        initialGroup.peers.map { it.toRatisPeer() },
     )
 
     override suspend fun start() {
@@ -66,7 +81,7 @@ class RatisRaftServer(
 
             val builtServer = withContext(Dispatchers.IO) {
                 ApacheRatisServer.newBuilder()
-                    .setGroup(ratisGroup)
+                    .setGroup(initialRatisGroup)
                     .setServerId(RatisPeerId.valueOf(id.value))
                     .setProperties(configuredProperties)
                     .setStateMachine(stateMachine)
@@ -83,13 +98,70 @@ class RatisRaftServer(
             val runningServer = ratisServer ?: return
             ratisServer = null
             val clientToClose = clientMutex.withLock {
-                cachedClient?.second.also { cachedClient = null }
+                cachedClient?.client.also { cachedClient = null }
             }
             withContext(Dispatchers.IO) {
                 clientToClose?.close()
                 runningServer.close()
             }
         }
+    }
+
+    override suspend fun addPeer(peer: RaftPeer) {
+        val server = ratisServer ?: error("RaftServer $id is not started")
+        val division = withContext(Dispatchers.IO) {
+            server.getDivision(ratisGroupId)
+        }
+        val ratisPeer = peer.toRatisPeer()
+        val existingPeers = division.raftConf.getAllPeers(RaftProtos.RaftPeerRole.FOLLOWER)
+        if (existingPeers.any { it.id == ratisPeer.id && it.address == ratisPeer.address }) {
+            return
+        }
+
+        val leaderId = awaitLeaderId(division)
+        val client = getOrCreateClient(division, leaderId)
+        val arguments = SetConfigurationRequest.Arguments.newBuilder()
+            .setMode(SetConfigurationRequest.Mode.ADD)
+            .setServersInNewConf(listOf(ratisPeer))
+            .build()
+
+        val reply = withContext(Dispatchers.IO) {
+            client.admin().setConfiguration(arguments)
+        }
+
+        reply.exception?.let { throw it }
+        check(reply.isSuccess) { "Failed to add peer $peer to group ${initialGroup.id}" }
+    }
+
+    override suspend fun removePeer(peerId: RaftPeerId) {
+        val server = ratisServer ?: error("RaftServer $id is not started")
+        val division = withContext(Dispatchers.IO) {
+            server.getDivision(ratisGroupId)
+        }
+        val ratisPeerId = RatisPeerId.valueOf(peerId.value)
+        val currentPeers = division.raftConf.getAllPeers(RaftProtos.RaftPeerRole.FOLLOWER).toList()
+        require(currentPeers.any { it.id == ratisPeerId }) {
+            "Peer $peerId is not a member of group ${initialGroup.id}"
+        }
+        val remainingPeers = currentPeers.filterNot { it.id == ratisPeerId }
+        require(remainingPeers.isNotEmpty()) {
+            "Cannot remove the last remaining peer $peerId from group ${initialGroup.id}"
+        }
+
+        val leaderId = awaitLeaderId(division)
+        val client = getOrCreateClient(division, leaderId)
+        val arguments = SetConfigurationRequest.Arguments.newBuilder()
+            .setMode(SetConfigurationRequest.Mode.COMPARE_AND_SET)
+            .setServersInCurrentConf(currentPeers)
+            .setServersInNewConf(remainingPeers)
+            .build()
+
+        val reply = withContext(Dispatchers.IO) {
+            client.admin().setConfiguration(arguments)
+        }
+
+        reply.exception?.let { throw it }
+        check(reply.isSuccess) { "Failed to remove peer $peerId from group ${initialGroup.id}" }
     }
 
     override suspend fun forwardCommitToLeader(
@@ -101,7 +173,7 @@ class RatisRaftServer(
             server.getDivision(ratisGroupId)
         }
         val leaderId = awaitLeaderId(division)
-        val client = getOrCreateClient(leaderId)
+        val client = getOrCreateClient(division, leaderId)
 
         val payload = TransactionCommit(
             transactionId = transactionId.toString(),
@@ -118,22 +190,26 @@ class RatisRaftServer(
         return !content.isEmpty && content.byteAt(0) == 1.toByte()
     }
 
-    private suspend fun getOrCreateClient(leaderId: RatisPeerId): RaftClient =
+    private suspend fun getOrCreateClient(
+        division: ApacheRatisServer.Division,
+        leaderId: RatisPeerId,
+    ): RaftClient =
         clientMutex.withLock {
+            val currentRatisGroup = division.group
             val existing = cachedClient
-            if (existing != null && existing.first == leaderId) {
-                return existing.second
+            if (existing != null && existing.leaderId == leaderId && existing.group == currentRatisGroup) {
+                return existing.client
             }
 
             withContext(Dispatchers.IO) {
-                existing?.second?.close()
+                existing?.client?.close()
                 RaftClient.newBuilder()
                     .setProperties(RaftProperties(properties))
-                    .setRaftGroup(ratisGroup)
+                    .setRaftGroup(currentRatisGroup)
                     .setLeaderId(leaderId)
                     .build()
             }.also { newClient ->
-                cachedClient = leaderId to newClient
+                cachedClient = CachedClient(leaderId, currentRatisGroup, newClient)
             }
         }
 
@@ -145,7 +221,7 @@ class RatisRaftServer(
         while (true) {
             division.info.leaderId?.let { return it }
             if (System.currentTimeMillis() >= deadline) {
-                error("No leader elected for RaftGroup ${group.id} within ${timeoutMs}ms")
+                error("No leader elected for RaftGroup ${initialGroup.id} within ${timeoutMs}ms")
             }
             delay(50.milliseconds)
         }
@@ -156,4 +232,22 @@ class RatisRaftServer(
             .setId(RatisPeerId.valueOf(id.value))
             .setAddress(address)
             .build()
+
+    private fun RatisGroup.toRaftGroup(): RaftGroup {
+        val mappedPeers = peers.map { ratisPeer ->
+            val separatorIndex = ratisPeer.address.lastIndexOf(':')
+            require(separatorIndex > 0 && separatorIndex < ratisPeer.address.lastIndex) {
+                "Invalid Ratis peer address '${ratisPeer.address}' for peer ${ratisPeer.id}"
+            }
+            RaftPeer(
+                id = RaftPeerId(ratisPeer.id.toString()),
+                host = ratisPeer.address.substring(0, separatorIndex),
+                port = ratisPeer.address.substring(separatorIndex + 1).toInt(),
+            )
+        }
+        return RaftGroup(
+            id = initialGroup.id,
+            peers = mappedPeers,
+        )
+    }
 }

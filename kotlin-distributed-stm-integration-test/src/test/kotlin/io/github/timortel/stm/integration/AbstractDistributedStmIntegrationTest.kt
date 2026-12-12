@@ -178,6 +178,121 @@ abstract class AbstractDistributedStmIntegrationTest {
         }
     }
 
+    @Test
+    fun `late-joining peer catches up to cluster state and cluster continues after peer removal`() {
+        runBlocking {
+            withTimeout(45_000L) {
+                val ports = findFreePorts(3)
+                val peer1 = RaftPeer(RaftPeerId("n1"), "127.0.0.1", ports[0])
+                val peer2 = RaftPeer(RaftPeerId("n2"), "127.0.0.1", ports[1])
+                val peer3 = RaftPeer(RaftPeerId("n3"), "127.0.0.1", ports[2])
+                val groupId = RaftGroupId.random()
+
+                val initialGroup = RaftGroup(id = groupId, peers = listOf(peer1, peer2))
+                val factory = createRaftServerFactory(tempDir)
+                val server1 = factory.create(peer1.id, initialGroup)
+                val server2 = factory.create(peer2.id, initialGroup)
+                var server3: RaftServer? = null
+
+                server1.start()
+                server2.start()
+                try {
+                    server1.atomically {
+                        newTInt("counter", 1)
+                        newTString("stage", "two-nodes")
+                        newTBoolean("ready", true)
+                        newTSerializable("audit", AuditState(updates = 1, lastActor = "n1"))
+                    }
+                    awaitTVar(server2) { getTInt("counter") }
+                    awaitTVar(server2) { getTString("stage") }
+                    awaitTVar(server2) { getTBoolean("ready") }
+                    awaitTVar(server2) { getTSerializable<AuditState>("audit") }
+
+                    server2.atomically {
+                        val counter = getTInt("counter")!!
+                        val stage = getTString("stage")!!
+                        val audit = getTSerializable<AuditState>("audit")!!
+
+                        counter.write(counter.read() + 41)
+                        stage.write("${stage.read()}-updated")
+                        audit.write(AuditState(updates = audit.read().updates + 1, lastActor = "n2"))
+                    }
+
+                    // Start a late third server and add it at runtime
+                    val expandedGroup = RaftGroup(id = groupId, peers = listOf(peer1, peer2, peer3))
+                    val lateServer = factory.create(peer3.id, expandedGroup).also {
+                        server3 = it
+                        it.start()
+                    }
+                    server1.addPeer(peer3)
+
+                    awaitTVar(lateServer) { getTInt("counter") }
+                    awaitTVar(lateServer) { getTString("stage") }
+                    awaitTVar(lateServer) { getTBoolean("ready") }
+                    awaitTVar(lateServer) { getTSerializable<AuditState>("audit") }
+
+                    val expectedBeforeFurtherTx = listOf(42, "two-nodes-updated", true, AuditState(2, "n2"))
+                    listOf(server1, server2, lateServer).forEach { server ->
+                        val actual = server.atomically {
+                            listOf(
+                                getTInt("counter")!!.read(),
+                                getTString("stage")!!.read(),
+                                getTBoolean("ready")!!.read(),
+                                getTSerializable<AuditState>("audit")!!.read(),
+                            )
+                        }
+                        assertEquals(expectedBeforeFurtherTx, actual, "Late-join state mismatch on ${server.id}")
+                        assertEquals(
+                            setOf(peer1.id, peer2.id, peer3.id),
+                            server.group.peers.map { it.id }.toSet(),
+                            "Peer list mismatch on ${server.id} after addPeer",
+                        )
+                    }
+
+                    // Late-joined server participates in a new transaction
+                    lateServer.atomically {
+                        val counter = getTInt("counter")!!
+                        val audit = getTSerializable<AuditState>("audit")!!
+                        counter.write(counter.read() + 8)
+                        audit.write(AuditState(updates = audit.read().updates + 1, lastActor = "n3"))
+                    }
+
+                    // Remove peer2 at runtime and verify remaining nodes continue and converge
+                    server1.removePeer(peer2.id)
+                    server2.stop()
+
+                    assertEquals(
+                        setOf(peer1.id, peer3.id),
+                        server1.group.peers.map { it.id }.toSet(),
+                    )
+
+                    lateServer.atomically {
+                        val counter = getTInt("counter")!!
+                        val stage = getTString("stage")!!
+                        counter.write(counter.read() + 50)
+                        stage.write("post-removal")
+                    }
+
+                    val expectedFinal = Triple(100, "post-removal", AuditState(3, "n3"))
+                    listOf(server1, lateServer).forEach { server ->
+                        val actual = server.atomically {
+                            Triple(
+                                getTInt("counter")!!.read(),
+                                getTString("stage")!!.read(),
+                                getTSerializable<AuditState>("audit")!!.read(),
+                            )
+                        }
+                        assertEquals(expectedFinal, actual, "Post-removal state mismatch on ${server.id}")
+                    }
+                } finally {
+                    server3?.stop()
+                    server2.stop()
+                    server1.stop()
+                }
+            }
+        }
+    }
+
     private suspend fun <T, V : TVar<T>> awaitTVar(
         server: RaftServer,
         timeoutMs: Long = 10_000L,

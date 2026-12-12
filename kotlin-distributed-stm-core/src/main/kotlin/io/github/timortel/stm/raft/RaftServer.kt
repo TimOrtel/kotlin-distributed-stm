@@ -15,6 +15,10 @@ abstract class RaftServer {
 
     abstract suspend fun stop()
 
+    abstract suspend fun addPeer(peer: RaftPeer)
+
+    abstract suspend fun removePeer(peerId: RaftPeerId)
+
     suspend fun <A> atomically(
         transactionId: UUID = UUID.randomUUID(),
         f: Stm.() -> A,
