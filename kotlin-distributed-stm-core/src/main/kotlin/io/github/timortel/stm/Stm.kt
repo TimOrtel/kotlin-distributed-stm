@@ -54,6 +54,8 @@ interface Stm {
     fun <T> TVar<T>.read(): T
 
     fun <T> TVar<T>.write(value: T)
+
+    fun retry(): Nothing
 }
 
 inline fun <reified T> Stm.newTSerializable(

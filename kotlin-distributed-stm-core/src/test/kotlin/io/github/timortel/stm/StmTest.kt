@@ -1,5 +1,6 @@
 package io.github.timortel.stm
 
+import io.github.timortel.stm.internal.BlockedIndefinitely
 import io.github.timortel.stm.raft.RaftGroup
 import io.github.timortel.stm.raft.RaftGroupId
 import io.github.timortel.stm.raft.RaftPeer
@@ -532,4 +533,56 @@ class StmTest {
             assertEquals(workers * incrementsPerWorker, server.atomically { counter.read() })
             assertEquals(1, server.maxConcurrentApplyCommits.get())
         }
+
+    @Test
+    fun `retry suspends transaction until a read TVar is modified and committed`() = withTestServer { server ->
+        val gate = server.atomically { newTInt("gate", 0) }
+        val waitingStarted = CompletableDeferred<Unit>()
+        var attempts = 0
+
+        coroutineScope {
+            val waiter = async(Dispatchers.Default) {
+                server.atomically {
+                    attempts++
+                    val current = gate.read()
+                    if (current < 10) {
+                        waitingStarted.complete(Unit)
+                        retry()
+                    }
+                    gate.write(current + 5)
+                    current + 5
+                }
+            }
+
+            waitingStarted.await()
+            assertFalse(waiter.isCompleted)
+
+            // Updating an unrelated variable should not satisfy the condition (or keep waiting if still < 10)
+            server.atomically { gate.write(3) }
+            server.atomically { gate.write(10) }
+
+            assertEquals(15, waiter.await())
+        }
+
+        assertTrue(attempts >= 2)
+        assertEquals(15, server.atomically { gate.read() })
+    }
+
+    @Test
+    fun `retry throws BlockedIndefinitely when no committed TVars were read`() = withTestServer { server ->
+        assertFailsWith<BlockedIndefinitely> {
+            server.atomically {
+                retry()
+            }
+        }
+
+        assertFailsWith<BlockedIndefinitely> {
+            server.atomically {
+                val transient = newTInt("never-committed", 1)
+                if (transient.read() == 1) {
+                    retry()
+                }
+            }
+        }
+    }
 }

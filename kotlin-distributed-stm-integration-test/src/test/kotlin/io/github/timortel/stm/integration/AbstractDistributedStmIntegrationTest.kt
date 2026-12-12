@@ -10,7 +10,9 @@ import io.github.timortel.stm.raft.RaftPeer
 import io.github.timortel.stm.raft.RaftPeerId
 import io.github.timortel.stm.raft.RaftServer
 import io.github.timortel.stm.raft.RaftServerFactory
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -289,6 +291,48 @@ abstract class AbstractDistributedStmIntegrationTest {
                     server2.stop()
                     server1.stop()
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `transaction blocked on retry wakes up when another server commits an update`() {
+        withThreeNodeCluster { (server1, server2, server3) ->
+            server1.atomically {
+                newTInt("signal", 0)
+            }
+
+            listOf(server1, server2, server3).forEach { server ->
+                awaitTVar(server) { getTInt("signal") }
+            }
+
+            val waiterEnteredRetry = CompletableDeferred<Unit>()
+            coroutineScope {
+                val waitingTx = async(Dispatchers.Default) {
+                    server2.atomically {
+                        val signal = getTInt("signal")!!
+                        val current = signal.read()
+                        if (current < 10) {
+                            waiterEnteredRetry.complete(Unit)
+                            retry()
+                        }
+                        signal.write(current + 1)
+                        current + 1
+                    }
+                }
+
+                waiterEnteredRetry.await()
+                server3.atomically {
+                    val signal = getTInt("signal")!!
+                    signal.write(10)
+                }
+
+                assertEquals(11, waitingTx.await())
+            }
+
+            listOf(server1, server2, server3).forEach { server ->
+                val value = server.atomically { getTInt("signal")!!.read() }
+                assertEquals(11, value, "Signal value mismatch on ${server.id}")
             }
         }
     }

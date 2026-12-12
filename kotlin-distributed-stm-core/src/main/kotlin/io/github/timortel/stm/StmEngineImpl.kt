@@ -2,14 +2,13 @@ package io.github.timortel.stm
 
 import io.github.timortel.stm.internal.BlockedIndefinitely
 import io.github.timortel.stm.internal.RetryException
-import io.github.timortel.stm.internal.TVarState
 import io.github.timortel.stm.internal.Waiter
 import io.github.timortel.stm.internal.state
 import io.github.timortel.stm.raft.StmValue
 import io.github.timortel.stm.raft.TransactionAccessEntry
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.KSerializer
-import java.util.UUID
+import java.util.*
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.Continuation
@@ -101,29 +100,27 @@ internal class StmEngineImpl(
         val toStmValue: (A) -> StmValue
     ) {
         fun update(a: A) {
-            newVal = Value.Change(a)
+            newVal = Value.WithValue(a, isChanged = true)
         }
 
         fun read(): Value<A> = when (val current = newVal) {
-            is Value.Change -> current
-            is Value.NoChange -> initialVal
-            is Value.NotPresent -> current
+            is Value.WithValue -> current
+            is Value.NoValue -> initialVal
         }
 
         fun getInitialStmValue(): StmValue = when (val v = initialVal) {
-            is Value.Change -> toStmValue(v.value)
-            else -> throw IllegalStateException("Unknown initial value: $v")
+            is Value.WithValue -> toStmValue(v.value)
+            is Value.NoValue -> throw IllegalStateException("Unknown initial value: $v")
         }
 
-        fun getUpdatedStmValue(): StmValue = when (val v = newVal) {
-            is Value.Change -> toStmValue(v.value)
-            else -> throw IllegalStateException("Unknown initial value: $v")
+        fun getUpdatedStmValue(): StmValue? = when (val v = newVal) {
+            is Value.WithValue -> if (v.isChanged) toStmValue(v.value) else null
+            is Value.NoValue -> null
         }
 
         sealed interface Value<A> {
-            class NoChange<A> : Value<A>
-            class NotPresent<A> : Value<A>
-            data class Change<A>(val value: A) : Value<A>
+            class NoValue<A> : Value<A>
+            data class WithValue<A>(val value: A, val isChanged: Boolean) : Value<A>
         }
     }
 
@@ -135,7 +132,7 @@ internal class StmEngineImpl(
 
         @Suppress("UNCHECKED_CAST")
         private fun <T> readVar(v: TVar<T>): Entry.Value<T> =
-            (accessMap[v as TVar<Any?>]?.read() ?: parent?.readVar(v) ?: Entry.Value.NotPresent()) as Entry.Value<T>
+            (accessMap[v as TVar<Any?>]?.read() ?: parent?.readVar(v) ?: Entry.Value.NoValue()) as Entry.Value<T>
 
         private fun findLocalTVar(id: String): TVar<*>? =
             accessMap.keys.find { it.id == id } ?: parent?.findLocalTVar(id)
@@ -162,8 +159,8 @@ internal class StmEngineImpl(
                 "TVar with id '${tVar.id}' already exists in this transaction"
             }
             accessMap[tVar as TVar<Any?>] = Entry(
-                initialVal = Entry.Value.NotPresent(),
-                newVal = Entry.Value.Change(initialValue),
+                initialVal = Entry.Value.NoValue(),
+                newVal = Entry.Value.WithValue(initialValue, isChanged = true),
                 toStmValue = tVar.toStmValue,
             )
             return tVar
@@ -257,16 +254,15 @@ internal class StmEngineImpl(
         override fun <T> TVar<T>.read(): T {
             val tvar = this as TVar<Any?>
             return when (val r = readVar(tvar)) {
-                is Entry.Value.NotPresent -> tvar.state.readI().also {
+                is Entry.Value.NoValue -> tvar.state.readI().also {
                     accessMap[tvar] = Entry(
-                        initialVal = Entry.Value.Change(it),
-                        newVal = Entry.Value.NoChange(),
+                        initialVal = Entry.Value.WithValue(it, isChanged = false),
+                        newVal = Entry.Value.WithValue(it, isChanged = false),
                         toStmValue = toStmValue
                     )
                 } as T
 
-                is Entry.Value.Change -> r.value as T
-                is Entry.Value.NoChange -> error("Unexpected NoChange value when reading TVar '${tvar.id}'")
+                is Entry.Value.WithValue -> r.value as T
             }
         }
 
@@ -275,19 +271,20 @@ internal class StmEngineImpl(
             val tvar = this as TVar<Any?>
             (accessMap[tvar] as? Entry<T>)?.update(value) ?: tvar.state.readI().let {
                 accessMap[tvar] = Entry(
-                    initialVal = Entry.Value.Change(it),
-                    newVal = Entry.Value.Change(value),
+                    initialVal = Entry.Value.WithValue(it, isChanged = false),
+                    newVal = Entry.Value.WithValue(value, isChanged = true),
                     toStmValue = toStmValue
                 )
             }
         }
 
+        override fun retry(): Nothing = throw RetryException()
+
         fun validate(): Boolean =
             accessMap.all { (tv, entry) ->
                 when (val initial = entry.initialVal) {
-                    is Entry.Value.NotPresent -> tVars[tv.id] == null
-                    is Entry.Value.Change -> tv.state._value === initial.value
-                    is Entry.Value.NoChange -> error("Unexpected NoChange initial value for TVar '${tv.id}'")
+                    is Entry.Value.NoValue -> tVars[tv.id] == null
+                    is Entry.Value.WithValue -> tv.state._value === initial.value
                 }
             }
     }
@@ -313,21 +310,25 @@ internal class StmEngineImpl(
                 } catch (_: RetryException) {
                     val committedReads = frame.accessMap.mapNotNull { (tv, entry) ->
                         val initial = entry.initialVal
-                        if (initial is Entry.Value.Change) tv to initial.value else null
+                        if (initial is Entry.Value.WithValue) tv to initial.value else null
                     }
                     if (committedReads.isEmpty()) throw BlockedIndefinitely()
 
                     val registered = mutableListOf<TVar<Any?>>()
-                    suspendCancellableCoroutine susp@{ k ->
-                        cont.set(k)
+                    try {
+                        suspendCancellableCoroutine susp@{ k ->
+                            cont.set(k)
 
-                        committedReads
-                            .forEach { (tv, initialValue) ->
-                                if (tv.state.registerWaiting(this, initialValue)) registered.add(tv)
-                                else return@susp
-                            }
+                            committedReads
+                                .forEach { (tv, initialValue) ->
+                                    if (tv.state.registerWaiting(this, initialValue)) registered.add(tv)
+                                    else return@susp
+                                }
+                        }
+                    } finally {
+                        cont.set(null)
+                        registered.forEach { it.state.removeWaiting(this) }
                     }
-                    registered.forEach { it.state.removeWaiting(this) }
                 } catch (e: Throwable) {
                     if (frame.validate()) throw e
                 }
@@ -338,21 +339,16 @@ internal class StmEngineImpl(
             val createdTVars = mutableMapOf<String, TVar<*>>()
             val serializableAccessMap = accessMap.entries.associate { (tv, entry) ->
                 val initialValue = when (entry.initialVal) {
-                    is Entry.Value.NotPresent -> {
+                    is Entry.Value.NoValue -> {
                         createdTVars[tv.id] = tv
                         null
                     }
 
-                    is Entry.Value.Change -> entry.getInitialStmValue()
-                    is Entry.Value.NoChange -> error("Unexpected NoChange initial value for TVar '${tv.id}'")
-                }
-                val newValue = when (entry.newVal) {
-                    is Entry.Value.Change -> entry.getUpdatedStmValue()
-                    is Entry.Value.NoChange, is Entry.Value.NotPresent -> null
+                    is Entry.Value.WithValue -> entry.getInitialStmValue()
                 }
                 tv.id to TransactionAccessEntry(
                     initialValue = initialValue,
-                    newValue = newValue,
+                    newValue = entry.getUpdatedStmValue(),
                 )
             }
 

@@ -219,7 +219,10 @@ class RatisRaftServer(
     ): RatisPeerId {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
-            division.info.leaderId?.let { return it }
+            val leaderId = division.info.leaderId
+            if (leaderId != null && division.group.getPeer(leaderId) != null) {
+                return leaderId
+            }
             if (System.currentTimeMillis() >= deadline) {
                 error("No leader elected for RaftGroup ${initialGroup.id} within ${timeoutMs}ms")
             }
