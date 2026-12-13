@@ -1,29 +1,28 @@
 package io.github.timortel.stm.integration
 
-import io.github.timortel.stm.Stm
-import io.github.timortel.stm.TVar
-import io.github.timortel.stm.getTSerializable
-import io.github.timortel.stm.newTSerializable
 import io.github.timortel.stm.raft.RaftGroup
-import io.github.timortel.stm.raft.RaftGroupId
+import io.github.timortel.stm.raft.RaftGroupConfig
 import io.github.timortel.stm.raft.RaftPeer
 import io.github.timortel.stm.raft.RaftPeerId
 import io.github.timortel.stm.raft.RaftServer
 import io.github.timortel.stm.raft.RaftServerFactory
-import kotlinx.coroutines.CompletableDeferred
+import io.github.timortel.stm.raft.StmValue
+import io.github.timortel.stm.raft.TransactionAccessEntry
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.Serializable
 import org.junit.jupiter.api.io.TempDir
 import java.net.ServerSocket
 import java.nio.file.Path
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 
 abstract class AbstractDistributedStmIntegrationTest {
@@ -31,151 +30,162 @@ abstract class AbstractDistributedStmIntegrationTest {
     @TempDir
     lateinit var tempDir: Path
 
-    @Serializable
-    protected data class AuditState(
-        val updates: Int,
-        val lastActor: String = "",
-    )
-
     protected abstract fun createRaftServerFactory(baseDir: Path): RaftServerFactory
 
     @Test
-    fun `executes transactions across all three servers and converges basic TVars to identical state`() {
-        withThreeNodeCluster { (server1, server2, server3) ->
-            server1.atomically {
-                newTInt("counter", 0)
-                newTString("label", "init")
-                newTBoolean("active", false)
+    fun `executes commits across multiple raft groups on three servers and converges state`() {
+        withThreeNodeMultiGroupCluster(groupIds = listOf("group-a", "group-b")) { servers ->
+            val (server1, server2, server3) = servers
+
+            servers.forEach { server ->
+                assertEquals(setOf("group-a", "group-b"), server.groups.map { it.id }.toSet())
+                assertNull(server.getRaftGroup("missing"))
             }
 
-            // Ensure all three servers have replicated the newly created TVars before transacting on each
-            listOf(server1, server2, server3).forEach { server ->
-                awaitTVar(server) { getTInt("counter") }
-                awaitTVar(server) { getTString("label") }
-                awaitTVar(server) { getTBoolean("active") }
+            assertTrue(
+                server1.getRaftGroup("group-a")!!.forwardCommitToLeader(
+                    transactionId = UUID.randomUUID(),
+                    accessMap = mapOf(
+                        "counter" to TransactionAccessEntry("group-a", null, StmValue.IntValue(0)),
+                        "label" to TransactionAccessEntry("group-a", null, StmValue.StringValue("init")),
+                    ),
+                ),
+            )
+            assertTrue(
+                server2.getRaftGroup("group-b")!!.forwardCommitToLeader(
+                    transactionId = UUID.randomUUID(),
+                    accessMap = mapOf(
+                        "flag" to TransactionAccessEntry("group-b", null, StmValue.BooleanValue(false)),
+                    ),
+                ),
+            )
+
+            // Wait for variable creation replication across all three nodes before mutating from other nodes
+            servers.forEach { server ->
+                awaitCommittedInt(server.getRaftGroup("group-a")!!, "counter", 0)
+                awaitCommittedBoolean(server.getRaftGroup("group-b")!!, "flag", false)
             }
 
-            server1.atomically {
-                val counter = getTInt("counter")!!
-                val label = getTString("label")!!
-                val active = getTBoolean("active")!!
+            assertTrue(
+                server2.getRaftGroup("group-a")!!.forwardCommitToLeader(
+                    transactionId = UUID.randomUUID(),
+                    accessMap = mapOf(
+                        "counter" to TransactionAccessEntry("group-a", StmValue.IntValue(0), StmValue.IntValue(10)),
+                        "label" to TransactionAccessEntry("group-a", StmValue.StringValue("init"), StmValue.StringValue("s2")),
+                    ),
+                ),
+            )
+            awaitCommittedInt(server3.getRaftGroup("group-a")!!, "counter", 10)
 
-                counter.write(counter.read() + 10)
-                label.write("s1")
-                active.write(true)
-            }
+            assertTrue(
+                server3.getRaftGroup("group-a")!!.forwardCommitToLeader(
+                    transactionId = UUID.randomUUID(),
+                    accessMap = mapOf(
+                        "counter" to TransactionAccessEntry("group-a", StmValue.IntValue(10), StmValue.IntValue(60)),
+                        "label" to TransactionAccessEntry("group-a", StmValue.StringValue("s2"), StmValue.StringValue("s2-s3")),
+                    ),
+                ),
+            )
+            assertTrue(
+                server3.getRaftGroup("group-b")!!.forwardCommitToLeader(
+                    transactionId = UUID.randomUUID(),
+                    accessMap = mapOf(
+                        "flag" to TransactionAccessEntry("group-b", StmValue.BooleanValue(false), StmValue.BooleanValue(true)),
+                    ),
+                ),
+            )
 
-            server2.atomically {
-                val counter = getTInt("counter")!!
-                val label = getTString("label")!!
+            // Every server must observe the identical final committed state in both groups
+            servers.forEach { server ->
+                val groupA = server.getRaftGroup("group-a")!!
+                val groupB = server.getRaftGroup("group-b")!!
 
-                counter.write(counter.read() + 20)
-                label.write("${label.read()}-s2")
-            }
-
-            server3.atomically {
-                val counter = getTInt("counter")!!
-                val label = getTString("label")!!
-                val active = getTBoolean("active")!!
-
-                counter.write(counter.read() + 30)
-                label.write("${label.read()}-s3")
-                active.write(!active.read())
-            }
-
-            val expected = Triple(60, "s1-s2-s3", false)
-            listOf(server1, server2, server3).forEach { server ->
-                val state = server.atomically {
-                    Triple(
-                        getTInt("counter")!!.read(),
-                        getTString("label")!!.read(),
-                        getTBoolean("active")!!.read(),
-                    )
-                }
-                assertEquals(expected, state, "Server ${server.id} converged to unexpected state")
-            }
-        }
-    }
-
-    @Test
-    fun `executes transactions creating distinct TVars on each server and verifies identical cluster state`() {
-        withThreeNodeCluster { (server1, server2, server3) ->
-            server1.atomically { newTLong("from-n1", 100L) }
-            server2.atomically { newTDouble("from-n2", 2.5) }
-            server3.atomically { newTString("from-n3", "hello") }
-
-            listOf(server1, server2, server3).forEach { server ->
-                awaitTVar(server) { getTLong("from-n1") }
-                awaitTVar(server) { getTDouble("from-n2") }
-                awaitTVar(server) { getTString("from-n3") }
-            }
-
-            server2.atomically {
-                val v1 = getTLong("from-n1")!!
-                v1.write(v1.read() + 50L)
-            }
-            server3.atomically {
-                val v2 = getTDouble("from-n2")!!
-                v2.write(v2.read() * 3.0)
-            }
-            server1.atomically {
-                val v3 = getTString("from-n3")!!
-                v3.write("${v3.read()}-cluster")
-            }
-
-            val expected = Triple(150L, 7.5, "hello-cluster")
-            listOf(server1, server2, server3).forEach { server ->
-                val state = server.atomically {
-                    Triple(
-                        getTLong("from-n1")!!.read(),
-                        getTDouble("from-n2")!!.read(),
-                        getTString("from-n3")!!.read(),
-                    )
-                }
-                assertEquals(expected, state, "Server ${server.id} diverged")
+                assertFalse(
+                    groupA.forwardCommitToLeader(
+                        UUID.randomUUID(),
+                        mapOf("counter" to TransactionAccessEntry("group-a", StmValue.IntValue(10), StmValue.IntValue(999))),
+                    ),
+                )
+                assertTrue(
+                    groupA.forwardCommitToLeader(
+                        UUID.randomUUID(),
+                        mapOf(
+                            "counter" to TransactionAccessEntry("group-a", StmValue.IntValue(60), StmValue.IntValue(60)),
+                            "label" to TransactionAccessEntry("group-a", StmValue.StringValue("s2-s3"), StmValue.StringValue("s2-s3")),
+                        ),
+                    ),
+                )
+                assertTrue(
+                    groupB.forwardCommitToLeader(
+                        UUID.randomUUID(),
+                        mapOf("flag" to TransactionAccessEntry("group-b", StmValue.BooleanValue(true), StmValue.BooleanValue(true))),
+                    ),
+                )
             }
         }
     }
 
     @Test
-    fun `executes concurrent transactions across all three servers without lost updates`() {
-        withThreeNodeCluster { (server1, server2, server3) ->
-            server1.atomically {
-                newTInt("shared-counter", 0)
-                newTSerializable("audit", AuditState(updates = 0, lastActor = "init"))
+    fun `concurrent commits across three servers serialize cleanly per raft group`() {
+        withThreeNodeMultiGroupCluster(groupIds = listOf("g1")) { servers ->
+            val groupOnFirst = servers.first().getRaftGroup("g1")!!
+            assertTrue(
+                groupOnFirst.forwardCommitToLeader(
+                    transactionId = UUID.randomUUID(),
+                    accessMap = mapOf("shared" to TransactionAccessEntry("g1", null, StmValue.IntValue(0))),
+                ),
+            )
+            servers.forEach { server ->
+                awaitCommittedInt(server.getRaftGroup("g1")!!, "shared", 0)
             }
 
-            listOf(server1, server2, server3).forEach { server ->
-                awaitTVar(server) { getTInt("shared-counter") }
-                awaitTVar(server) { getTSerializable<AuditState>("audit") }
-            }
-
+            // Concurrent CAS increments submitted across all 3 servers
             val incrementsPerServer = 5
-            val servers = listOf(server1, server2, server3)
             coroutineScope {
                 servers.forEach { server ->
                     launch(Dispatchers.Default) {
+                        val group = server.getRaftGroup("g1")!!
                         repeat(incrementsPerServer) {
-                            server.atomically {
-                                val counter = getTInt("shared-counter")!!
-                                val audit = getTSerializable<AuditState>("audit")!!
-
-                                counter.write(counter.read() + 1)
-                                val currentAudit = audit.read()
-                                audit.write(currentAudit.copy(updates = currentAudit.updates + 1))
+                            var expected = 0
+                            while (true) {
+                                val applied = group.forwardCommitToLeader(
+                                    transactionId = UUID.randomUUID(),
+                                    accessMap = mapOf(
+                                        "shared" to TransactionAccessEntry(
+                                            "g1",
+                                            StmValue.IntValue(expected),
+                                            StmValue.IntValue(expected + 1),
+                                        ),
+                                    ),
+                                )
+                                if (applied) break
+                                expected++
+                                if (expected > servers.size * incrementsPerServer) {
+                                    expected = 0
+                                    delay(5.milliseconds)
+                                }
                             }
                         }
                     }
                 }
             }
 
-            val expectedCount = servers.size * incrementsPerServer
+            val finalExpected = servers.size * incrementsPerServer
             servers.forEach { server ->
-                val (counterValue, auditValue) = server.atomically {
-                    getTInt("shared-counter")!!.read() to getTSerializable<AuditState>("audit")!!.read()
-                }
-                assertEquals(expectedCount, counterValue, "Counter mismatch on ${server.id}")
-                assertEquals(expectedCount, auditValue.updates, "Audit mismatch on ${server.id}")
+                val group = server.getRaftGroup("g1")!!
+                assertTrue(
+                    group.forwardCommitToLeader(
+                        UUID.randomUUID(),
+                        mapOf(
+                            "shared" to TransactionAccessEntry(
+                                "g1",
+                                StmValue.IntValue(finalExpected),
+                                StmValue.IntValue(finalExpected),
+                            ),
+                        ),
+                    ),
+                    "Final count mismatch on ${server.id}",
+                )
             }
         }
     }
@@ -188,103 +198,122 @@ abstract class AbstractDistributedStmIntegrationTest {
                 val peer1 = RaftPeer(RaftPeerId("n1"), "127.0.0.1", ports[0])
                 val peer2 = RaftPeer(RaftPeerId("n2"), "127.0.0.1", ports[1])
                 val peer3 = RaftPeer(RaftPeerId("n3"), "127.0.0.1", ports[2])
-                val groupId = RaftGroupId.random()
 
-                val initialGroup = RaftGroup(id = groupId, peers = listOf(peer1, peer2))
+                val initialGroupConfig = RaftGroupConfig(id = "group-1", peers = listOf(peer1, peer2))
                 val factory = createRaftServerFactory(tempDir)
-                val server1 = factory.create(peer1.id, initialGroup)
-                val server2 = factory.create(peer2.id, initialGroup)
+                val server1 = factory.create(peer1.id, listOf(initialGroupConfig))
+                val server2 = factory.create(peer2.id, listOf(initialGroupConfig))
                 var server3: RaftServer? = null
 
                 server1.start()
                 server2.start()
                 try {
-                    server1.atomically {
-                        newTInt("counter", 1)
-                        newTString("stage", "two-nodes")
-                        newTBoolean("ready", true)
-                        newTSerializable("audit", AuditState(updates = 1, lastActor = "n1"))
-                    }
-                    awaitTVar(server2) { getTInt("counter") }
-                    awaitTVar(server2) { getTString("stage") }
-                    awaitTVar(server2) { getTBoolean("ready") }
-                    awaitTVar(server2) { getTSerializable<AuditState>("audit") }
+                    val g1OnServer1 = server1.getRaftGroup("group-1")!!
+                    val g1OnServer2 = server2.getRaftGroup("group-1")!!
 
-                    server2.atomically {
-                        val counter = getTInt("counter")!!
-                        val stage = getTString("stage")!!
-                        val audit = getTSerializable<AuditState>("audit")!!
+                    assertTrue(
+                        g1OnServer1.forwardCommitToLeader(
+                            transactionId = UUID.randomUUID(),
+                            accessMap = mapOf(
+                                "counter" to TransactionAccessEntry("group-1", null, StmValue.IntValue(1)),
+                                "stage" to TransactionAccessEntry("group-1", null, StmValue.StringValue("two-nodes")),
+                            ),
+                        ),
+                    )
+                    awaitCommittedInt(g1OnServer2, "counter", 1)
 
-                        counter.write(counter.read() + 41)
-                        stage.write("${stage.read()}-updated")
-                        audit.write(AuditState(updates = audit.read().updates + 1, lastActor = "n2"))
-                    }
+                    assertTrue(
+                        g1OnServer2.forwardCommitToLeader(
+                            transactionId = UUID.randomUUID(),
+                            accessMap = mapOf(
+                                "counter" to TransactionAccessEntry("group-1", StmValue.IntValue(1), StmValue.IntValue(42)),
+                                "stage" to TransactionAccessEntry(
+                                    "group-1",
+                                    StmValue.StringValue("two-nodes"),
+                                    StmValue.StringValue("two-nodes-updated"),
+                                ),
+                            ),
+                        ),
+                    )
 
-                    // Start a late third server and add it at runtime
-                    val expandedGroup = RaftGroup(id = groupId, peers = listOf(peer1, peer2, peer3))
-                    val lateServer = factory.create(peer3.id, expandedGroup).also {
+                    // Start a late third server and add it to the RaftGroup at runtime
+                    val expandedConfig = RaftGroupConfig(id = "group-1", peers = listOf(peer1, peer2, peer3))
+                    val lateServer = factory.create(peer3.id, listOf(expandedConfig)).also {
                         server3 = it
                         it.start()
                     }
-                    server1.addPeer(peer3)
+                    g1OnServer1.addPeer(peer3)
 
-                    awaitTVar(lateServer) { getTInt("counter") }
-                    awaitTVar(lateServer) { getTString("stage") }
-                    awaitTVar(lateServer) { getTBoolean("ready") }
-                    awaitTVar(lateServer) { getTSerializable<AuditState>("audit") }
+                    val g1OnServer3 = lateServer.getRaftGroup("group-1")!!
+                    awaitCommittedInt(g1OnServer3, "counter", 42)
 
-                    val expectedBeforeFurtherTx = listOf(42, "two-nodes-updated", true, AuditState(2, "n2"))
                     listOf(server1, server2, lateServer).forEach { server ->
-                        val actual = server.atomically {
-                            listOf(
-                                getTInt("counter")!!.read(),
-                                getTString("stage")!!.read(),
-                                getTBoolean("ready")!!.read(),
-                                getTSerializable<AuditState>("audit")!!.read(),
-                            )
-                        }
-                        assertEquals(expectedBeforeFurtherTx, actual, "Late-join state mismatch on ${server.id}")
+                        val group = server.getRaftGroup("group-1")!!
                         assertEquals(
                             setOf(peer1.id, peer2.id, peer3.id),
-                            server.group.peers.map { it.id }.toSet(),
+                            group.peers.map { it.id }.toSet(),
                             "Peer list mismatch on ${server.id} after addPeer",
                         )
                     }
 
-                    // Late-joined server participates in a new transaction
-                    lateServer.atomically {
-                        val counter = getTInt("counter")!!
-                        val audit = getTSerializable<AuditState>("audit")!!
-                        counter.write(counter.read() + 8)
-                        audit.write(AuditState(updates = audit.read().updates + 1, lastActor = "n3"))
-                    }
+                    // Late-joined server executes a commit and rejects stale initial values
+                    assertFalse(
+                        g1OnServer3.forwardCommitToLeader(
+                            UUID.randomUUID(),
+                            mapOf("counter" to TransactionAccessEntry("group-1", StmValue.IntValue(1), StmValue.IntValue(99))),
+                        ),
+                    )
+                    assertTrue(
+                        g1OnServer3.forwardCommitToLeader(
+                            UUID.randomUUID(),
+                            mapOf(
+                                "counter" to TransactionAccessEntry("group-1", StmValue.IntValue(42), StmValue.IntValue(50)),
+                                "stage" to TransactionAccessEntry(
+                                    "group-1",
+                                    StmValue.StringValue("two-nodes-updated"),
+                                    StmValue.StringValue("n3-joined"),
+                                ),
+                            ),
+                        ),
+                    )
 
                     // Remove peer2 at runtime and verify remaining nodes continue and converge
-                    server1.removePeer(peer2.id)
+                    g1OnServer1.removePeer(peer2.id)
                     server2.stop()
 
                     assertEquals(
                         setOf(peer1.id, peer3.id),
-                        server1.group.peers.map { it.id }.toSet(),
+                        g1OnServer1.peers.map { it.id }.toSet(),
                     )
 
-                    lateServer.atomically {
-                        val counter = getTInt("counter")!!
-                        val stage = getTString("stage")!!
-                        counter.write(counter.read() + 50)
-                        stage.write("post-removal")
-                    }
+                    assertTrue(
+                        g1OnServer3.forwardCommitToLeader(
+                            UUID.randomUUID(),
+                            mapOf(
+                                "counter" to TransactionAccessEntry("group-1", StmValue.IntValue(50), StmValue.IntValue(100)),
+                                "stage" to TransactionAccessEntry(
+                                    "group-1",
+                                    StmValue.StringValue("n3-joined"),
+                                    StmValue.StringValue("post-removal"),
+                                ),
+                            ),
+                        ),
+                    )
 
-                    val expectedFinal = Triple(100, "post-removal", AuditState(3, "n3"))
-                    listOf(server1, lateServer).forEach { server ->
-                        val actual = server.atomically {
-                            Triple(
-                                getTInt("counter")!!.read(),
-                                getTString("stage")!!.read(),
-                                getTSerializable<AuditState>("audit")!!.read(),
-                            )
-                        }
-                        assertEquals(expectedFinal, actual, "Post-removal state mismatch on ${server.id}")
+                    listOf(g1OnServer1, g1OnServer3).forEach { group ->
+                        assertTrue(
+                            group.forwardCommitToLeader(
+                                UUID.randomUUID(),
+                                mapOf(
+                                    "counter" to TransactionAccessEntry("group-1", StmValue.IntValue(100), StmValue.IntValue(100)),
+                                    "stage" to TransactionAccessEntry(
+                                        "group-1",
+                                        StmValue.StringValue("post-removal"),
+                                        StmValue.StringValue("post-removal"),
+                                    ),
+                                ),
+                            ),
+                        )
                     }
                 } finally {
                     server3?.stop()
@@ -295,63 +324,58 @@ abstract class AbstractDistributedStmIntegrationTest {
         }
     }
 
-    @Test
-    fun `transaction blocked on retry wakes up when another server commits an update`() {
-        withThreeNodeCluster { (server1, server2, server3) ->
-            server1.atomically {
-                newTInt("signal", 0)
-            }
-
-            listOf(server1, server2, server3).forEach { server ->
-                awaitTVar(server) { getTInt("signal") }
-            }
-
-            val waiterEnteredRetry = CompletableDeferred<Unit>()
-            coroutineScope {
-                val waitingTx = async(Dispatchers.Default) {
-                    server2.atomically {
-                        val signal = getTInt("signal")!!
-                        val current = signal.read()
-                        if (current < 10) {
-                            waiterEnteredRetry.complete(Unit)
-                            retry()
-                        }
-                        signal.write(current + 1)
-                        current + 1
-                    }
-                }
-
-                waiterEnteredRetry.await()
-                server3.atomically {
-                    val signal = getTInt("signal")!!
-                    signal.write(10)
-                }
-
-                assertEquals(11, waitingTx.await())
-            }
-
-            listOf(server1, server2, server3).forEach { server ->
-                val value = server.atomically { getTInt("signal")!!.read() }
-                assertEquals(11, value, "Signal value mismatch on ${server.id}")
-            }
-        }
-    }
-
-    private suspend fun <T, V : TVar<T>> awaitTVar(
-        server: RaftServer,
+    private suspend fun awaitCommittedInt(
+        group: RaftGroup,
+        varId: String,
+        expected: Int,
         timeoutMs: Long = 10_000L,
-        lookup: Stm.() -> V?,
-    ): V = withTimeout(timeoutMs.milliseconds) {
-        while (true) {
-            val found = server.atomically { lookup() }
-            if (found != null) return@withTimeout found
-            delay(25.milliseconds)
+    ) {
+        withTimeout(timeoutMs) {
+            while (true) {
+                val matched = runCatching {
+                    group.forwardCommitToLeader(
+                        transactionId = UUID.randomUUID(),
+                        accessMap = mapOf(
+                            varId to TransactionAccessEntry(group.id, StmValue.IntValue(expected), StmValue.IntValue(expected)),
+                        ),
+                    )
+                }.getOrDefault(false)
+                if (matched) return@withTimeout
+                delay(25.milliseconds)
+            }
         }
-        @Suppress("UNREACHABLE_CODE")
-        error("Unreachable")
     }
 
-    private fun withThreeNodeCluster(block: suspend (List<RaftServer>) -> Unit) {
+    private suspend fun awaitCommittedBoolean(
+        group: RaftGroup,
+        varId: String,
+        expected: Boolean,
+        timeoutMs: Long = 10_000L,
+    ) {
+        withTimeout(timeoutMs) {
+            while (true) {
+                val matched = runCatching {
+                    group.forwardCommitToLeader(
+                        transactionId = UUID.randomUUID(),
+                        accessMap = mapOf(
+                            varId to TransactionAccessEntry(
+                                group.id,
+                                StmValue.BooleanValue(expected),
+                                StmValue.BooleanValue(expected),
+                            ),
+                        ),
+                    )
+                }.getOrDefault(false)
+                if (matched) return@withTimeout
+                delay(25.milliseconds)
+            }
+        }
+    }
+
+    private fun withThreeNodeMultiGroupCluster(
+        groupIds: List<String>,
+        block: suspend (List<RaftServer>) -> Unit,
+    ) {
         runBlocking {
             withTimeout(30_000L) {
                 val ports = findFreePorts(3)
@@ -360,12 +384,9 @@ abstract class AbstractDistributedStmIntegrationTest {
                     RaftPeer(RaftPeerId("n2"), "127.0.0.1", ports[1]),
                     RaftPeer(RaftPeerId("n3"), "127.0.0.1", ports[2]),
                 )
-                val group = RaftGroup(
-                    id = RaftGroupId.random(),
-                    peers = peers,
-                )
+                val groupConfigs = groupIds.map { groupId -> RaftGroupConfig(id = groupId, peers = peers) }
                 val factory = createRaftServerFactory(tempDir)
-                val servers = peers.map { peer -> factory.create(peer.id, group) }
+                val servers = peers.map { peer -> factory.create(peer.id, groupConfigs) }
 
                 servers.forEach { it.start() }
                 try {

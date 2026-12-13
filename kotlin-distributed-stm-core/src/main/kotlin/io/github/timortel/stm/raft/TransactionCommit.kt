@@ -49,6 +49,7 @@ sealed interface StmValue {
 
 @Serializable
 data class TransactionAccessEntry(
+    val groupId: String,
     val initialValue: StmValue? = null,
     val newValue: StmValue? = null,
 ) {

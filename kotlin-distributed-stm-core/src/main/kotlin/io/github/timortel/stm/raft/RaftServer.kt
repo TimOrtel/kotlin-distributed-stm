@@ -7,25 +7,27 @@ import java.util.UUID
 
 abstract class RaftServer {
     abstract val id: RaftPeerId
-    abstract val group: RaftGroup
+    abstract val groups: List<RaftGroup>
 
-    val stmEngine: StmEngine = StmEngineImpl(::forwardCommitToLeader)
+    val stmEngine: StmEngine = StmEngineImpl(
+        forwardCommitToLeader = ::forwardCommit,
+        isValidGroupId = { groupId -> getRaftGroup(groupId) != null },
+    )
 
     abstract suspend fun start()
 
     abstract suspend fun stop()
 
-    abstract suspend fun addPeer(peer: RaftPeer)
-
-    abstract suspend fun removePeer(peerId: RaftPeerId)
+    fun getRaftGroup(id: String): RaftGroup? = groups.find { it.id == id }
 
     suspend fun <A> atomically(
         transactionId: UUID = UUID.randomUUID(),
         f: Stm.() -> A,
     ): A = stmEngine.atomically(transactionId, f)
 
-    protected abstract suspend fun forwardCommitToLeader(
+    protected open suspend fun forwardCommit(
         transactionId: UUID,
         accessMap: Map<String, TransactionAccessEntry>,
-    ): Boolean
+    ) {
+    }
 }

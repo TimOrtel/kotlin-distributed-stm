@@ -1,6 +1,6 @@
 package io.github.timortel.stm.raft.ratis
 
-import io.github.timortel.stm.raft.RaftGroup
+import io.github.timortel.stm.raft.RaftGroupConfig
 import io.github.timortel.stm.raft.RaftPeerId
 import io.github.timortel.stm.raft.RaftServer
 import io.github.timortel.stm.raft.RaftServerFactory
@@ -12,10 +12,10 @@ class RatisRaftServerFactory(
     private val propertiesFactory: () -> RaftProperties = { RaftProperties() },
 ) : RaftServerFactory {
 
-    override fun create(serverId: RaftPeerId, group: RaftGroup): RaftServer =
+    override fun create(serverId: RaftPeerId, groups: List<RaftGroupConfig>): RaftServer =
         RatisRaftServer(
             id = serverId,
-            group = group,
+            groups = groups,
             storageDir = storageDirProvider(serverId),
             properties = propertiesFactory(),
         )

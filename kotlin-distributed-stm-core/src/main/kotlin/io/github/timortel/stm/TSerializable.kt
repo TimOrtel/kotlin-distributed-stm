@@ -8,9 +8,10 @@ import java.util.concurrent.atomic.AtomicReference
 
 class TSerializable<T> internal constructor(
     id: String,
+    groupId: String,
     initialValue: T,
     val serializer: KSerializer<T>,
-) : BasicTVar<T>(id = id, initialValue = initialValue) {
+) : BasicTVar<T>(id = id, groupId = groupId, initialValue = initialValue) {
     @OptIn(ExperimentalSerializationApi::class)
     override val toStmValue: (T) -> StmValue = { value ->
         StmValue.SerializedValue(ProtoBuf.encodeToByteArray(serializer, value))
@@ -30,8 +31,9 @@ class TSerializable<T> internal constructor(
  */
 internal class TSerializedPlaceholder(
     id: String,
+    groupId: String,
     initialValue: StmValue.SerializedValue,
-) : BasicTVar<StmValue.SerializedValue>(id = id, initialValue = initialValue) {
+) : BasicTVar<StmValue.SerializedValue>(id = id, groupId = groupId, initialValue = initialValue) {
     private val typedRef = AtomicReference<TSerializable<*>?>(null)
 
     override val toStmValue: (StmValue.SerializedValue) -> StmValue = { it }
@@ -55,6 +57,7 @@ internal class TSerializedPlaceholder(
         val currentBytes = state.readI()
         val created = TSerializable(
             id = id,
+            groupId = groupId,
             initialValue = ProtoBuf.decodeFromByteArray(serializer, currentBytes.bytes),
             serializer = serializer,
         )

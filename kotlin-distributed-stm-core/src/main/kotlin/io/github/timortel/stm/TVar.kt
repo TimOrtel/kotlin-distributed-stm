@@ -4,6 +4,7 @@ import io.github.timortel.stm.raft.StmValue
 
 interface TVar<T> {
     val id: String
+    val groupId: String
 
     val toStmValue: (T) -> StmValue
 

@@ -16,14 +16,15 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.Continuation
 
 internal class StmEngineImpl(
+    private val isValidGroupId: (String) -> Boolean = { true },
     private val forwardCommitToLeader: suspend (
         transactionId: UUID,
         accessMap: Map<String, TransactionAccessEntry>,
-    ) -> Boolean,
+    ) -> Unit,
 ) : StmEngine {
 
-    private val tVars = ConcurrentHashMap<String, TVar<*>>()
-    private val pendingCreatedTVars = ConcurrentHashMap<UUID, Map<String, TVar<*>>>()
+    private val tVars = ConcurrentHashMap<TVarKey, TVar<*>>()
+    private val pendingCreatedTVars = ConcurrentHashMap<UUID, Map<TVarKey, TVar<*>>>()
     private val pendingCommits = ConcurrentHashMap<UUID, CompletableDeferred<Boolean>>()
 
     override suspend fun <A> atomically(
@@ -55,40 +56,49 @@ internal class StmEngineImpl(
         accessMap: Map<String, TransactionAccessEntry>,
     ): Boolean {
         val validated = accessMap.map { (varId, entry) ->
+            require(entry.groupId.isNotBlank()) {
+                "GroupId for TVar '$varId' in transaction $transactionId must not be blank"
+            }
+            require(isValidGroupId(entry.groupId)) {
+                "Unknown RaftGroup '${entry.groupId}' for TVar '$varId' in transaction $transactionId"
+            }
+            val key = TVarKey(groupId = entry.groupId, id = varId)
             if (entry.isCreation) {
                 require(entry.newValue != null) {
                     "Created TVar '$varId' for transaction $transactionId must specify an initial value"
                 }
-                if (tVars[varId] != null) {
+                if (tVars[key] != null) {
                     return false
                 }
-                ValidatedCommitEntry(varId = varId, existingVar = null, entry = entry)
+                ValidatedCommitEntry(key = key, existingVar = null, entry = entry)
             } else {
-                val tvar = tVars[varId]
-                    ?: error("Unknown TVar '$varId' for transaction $transactionId")
+                val tvar = tVars[key]
+                    ?: error("Unknown TVar '$varId' in group '${entry.groupId}' for transaction $transactionId")
                 val initialValue = entry.initialValue
                     ?: error("Missing initial value for TVar '$varId' for transaction $transactionId")
                 if (tvar.state._value != (tvar as TVar<Any?>).fromStmValue(initialValue)) {
                     return false
                 }
-                ValidatedCommitEntry(varId = varId, existingVar = tvar, entry = entry)
+                ValidatedCommitEntry(key = key, existingVar = tvar, entry = entry)
             }
         }
 
         val pendingCreated = pendingCreatedTVars.remove(transactionId)
-        validated.forEach { (varId, existingVar, entry) ->
+        validated.forEach { (key, existingVar, entry) ->
             if (entry.isCreation) {
                 val newValue = entry.newValue!!
-                val createdVar = (pendingCreated?.get(varId) ?: createTVar(varId, newValue)) as TVar<Any?>
+                val createdVar = (pendingCreated?.get(key) ?: createTVar(key.id, entry.groupId, newValue)) as TVar<Any?>
                 createdVar.state.applyWrite(createdVar.fromStmValue(newValue))
-                val existing = tVars.putIfAbsent(createdVar.id, createdVar)
-                require(existing == null) { "TVar with id '${createdVar.id}' already exists" }
+                val existing = tVars.putIfAbsent(key, createdVar)
+                require(existing == null) {
+                    "TVar with id '${createdVar.id}' in group '${createdVar.groupId}' already exists"
+                }
             } else {
                 val newValue = entry.newValue
                 if (newValue != null) {
                     if (existingVar is TSerializedPlaceholder) {
                         val serialized = requireNotNull(newValue as? StmValue.SerializedValue) {
-                            "Expected SerializedValue for replicated TVar '$varId', got ${newValue::class}"
+                            "Expected SerializedValue for replicated TVar '${key.id}', got ${newValue::class}"
                         }
                         existingVar.onApplySerializedWrite(serialized)
                     } else {
@@ -102,17 +112,17 @@ internal class StmEngineImpl(
         return true
     }
 
-    private fun createTVar(id: String, initialValue: StmValue): TVar<*> = when (initialValue) {
-        is StmValue.ByteValue -> TByte(id = id, initialValue = initialValue.value)
-        is StmValue.ShortValue -> TShort(id = id, initialValue = initialValue.value)
-        is StmValue.IntValue -> TInt(id = id, initialValue = initialValue.value)
-        is StmValue.LongValue -> TLong(id = id, initialValue = initialValue.value)
-        is StmValue.FloatValue -> TFloat(id = id, initialValue = initialValue.value)
-        is StmValue.DoubleValue -> TDouble(id = id, initialValue = initialValue.value)
-        is StmValue.BooleanValue -> TBoolean(id = id, initialValue = initialValue.value)
-        is StmValue.CharValue -> TChar(id = id, initialValue = initialValue.value)
-        is StmValue.StringValue -> TString(id = id, initialValue = initialValue.value)
-        is StmValue.SerializedValue -> TSerializedPlaceholder(id = id, initialValue = initialValue)
+    private fun createTVar(id: String, groupId: String, initialValue: StmValue): TVar<*> = when (initialValue) {
+        is StmValue.ByteValue -> TByte(id = id, groupId = groupId, initialValue = initialValue.value)
+        is StmValue.ShortValue -> TShort(id = id, groupId = groupId, initialValue = initialValue.value)
+        is StmValue.IntValue -> TInt(id = id, groupId = groupId, initialValue = initialValue.value)
+        is StmValue.LongValue -> TLong(id = id, groupId = groupId, initialValue = initialValue.value)
+        is StmValue.FloatValue -> TFloat(id = id, groupId = groupId, initialValue = initialValue.value)
+        is StmValue.DoubleValue -> TDouble(id = id, groupId = groupId, initialValue = initialValue.value)
+        is StmValue.BooleanValue -> TBoolean(id = id, groupId = groupId, initialValue = initialValue.value)
+        is StmValue.CharValue -> TChar(id = id, groupId = groupId, initialValue = initialValue.value)
+        is StmValue.StringValue -> TString(id = id, groupId = groupId, initialValue = initialValue.value)
+        is StmValue.SerializedValue -> TSerializedPlaceholder(id = id, groupId = groupId, initialValue = initialValue)
     }
 
     private class Entry<A>(
@@ -155,29 +165,39 @@ internal class StmEngineImpl(
         private fun <T> readVar(v: TVar<T>): Entry.Value<T> =
             (accessMap[v as TVar<Any?>]?.read() ?: parent?.readVar(v) ?: Entry.Value.NoValue()) as Entry.Value<T>
 
-        private fun findLocalTVar(id: String): TVar<*>? =
-            accessMap.keys.find { it.id == id } ?: parent?.findLocalTVar(id)
+        private fun findLocalTVar(id: String, groupId: String): TVar<*>? =
+            accessMap.keys.find { it.id == id && it.groupId == groupId } ?: parent?.findLocalTVar(id, groupId)
 
-        private fun hasLocalTVar(id: String): Boolean = findLocalTVar(id) != null
+        private fun hasLocalTVar(id: String, groupId: String): Boolean = findLocalTVar(id, groupId) != null
 
-        private inline fun <reified V : TVar<*>> getTVar(id: String): V? {
-            val local = findLocalTVar(id)
+        private fun requireKnownGroupId(groupId: String) {
+            require(groupId.isNotBlank()) { "TVar groupId must not be blank" }
+            require(isValidGroupId(groupId)) { "Unknown RaftGroup '$groupId'" }
+        }
+
+        private inline fun <reified V : TVar<*>> getTVar(id: String, groupId: String): V? {
+            requireKnownGroupId(groupId)
+            val local = findLocalTVar(id, groupId)
             if (local != null) {
                 require(local is V) { "TVar '$id' is ${local::class.simpleName}, expected ${V::class.simpleName}" }
                 return local
             }
-            val committed = tVars[id] ?: return null
+            val committed = tVars[TVarKey(groupId = groupId, id = id)] ?: return null
             require(committed is V) { "TVar '$id' is ${committed::class.simpleName}, expected ${V::class.simpleName}" }
             return committed
         }
 
         @Suppress("UNCHECKED_CAST")
         private fun <T, V : TVar<T>> registerNewTVar(tVar: V, initialValue: T): V {
-            require(tVars[tVar.id] == null) {
-                "TVar with id '${tVar.id}' already exists"
+            require(isValidGroupId(tVar.groupId)) {
+                "Unknown RaftGroup '${tVar.groupId}'"
             }
-            require(!hasLocalTVar(tVar.id)) {
-                "TVar with id '${tVar.id}' already exists in this transaction"
+            val key = TVarKey(groupId = tVar.groupId, id = tVar.id)
+            require(tVars[key] == null) {
+                "TVar with id '${tVar.id}' in group '${tVar.groupId}' already exists"
+            }
+            require(!hasLocalTVar(tVar.id, tVar.groupId)) {
+                "TVar with id '${tVar.id}' in group '${tVar.groupId}' already exists in this transaction"
             }
             accessMap[tVar as TVar<Any?>] = Entry(
                 initialVal = Entry.Value.NoValue(),
@@ -187,66 +207,69 @@ internal class StmEngineImpl(
             return tVar
         }
 
-        override fun newTByte(id: String, initialValue: Byte): TByte =
-            registerNewTVar(TByte(id = id, initialValue = initialValue), initialValue)
+        override fun newTByte(id: String, groupId: String, initialValue: Byte): TByte =
+            registerNewTVar(TByte(id = id, groupId = groupId, initialValue = initialValue), initialValue)
 
-        override fun newTShort(id: String, initialValue: Short): TShort =
-            registerNewTVar(TShort(id = id, initialValue = initialValue), initialValue)
+        override fun newTShort(id: String, groupId: String, initialValue: Short): TShort =
+            registerNewTVar(TShort(id = id, groupId = groupId, initialValue = initialValue), initialValue)
 
-        override fun newTInt(id: String, initialValue: Int): TInt =
-            registerNewTVar(TInt(id = id, initialValue = initialValue), initialValue)
+        override fun newTInt(id: String, groupId: String, initialValue: Int): TInt =
+            registerNewTVar(TInt(id = id, groupId = groupId, initialValue = initialValue), initialValue)
 
-        override fun newTLong(id: String, initialValue: Long): TLong =
-            registerNewTVar(TLong(id = id, initialValue = initialValue), initialValue)
+        override fun newTLong(id: String, groupId: String, initialValue: Long): TLong =
+            registerNewTVar(TLong(id = id, groupId = groupId, initialValue = initialValue), initialValue)
 
-        override fun newTFloat(id: String, initialValue: Float): TFloat =
-            registerNewTVar(TFloat(id = id, initialValue = initialValue), initialValue)
+        override fun newTFloat(id: String, groupId: String, initialValue: Float): TFloat =
+            registerNewTVar(TFloat(id = id, groupId = groupId, initialValue = initialValue), initialValue)
 
-        override fun newTDouble(id: String, initialValue: Double): TDouble =
-            registerNewTVar(TDouble(id = id, initialValue = initialValue), initialValue)
+        override fun newTDouble(id: String, groupId: String, initialValue: Double): TDouble =
+            registerNewTVar(TDouble(id = id, groupId = groupId, initialValue = initialValue), initialValue)
 
-        override fun newTBoolean(id: String, initialValue: Boolean): TBoolean =
-            registerNewTVar(TBoolean(id = id, initialValue = initialValue), initialValue)
+        override fun newTBoolean(id: String, groupId: String, initialValue: Boolean): TBoolean =
+            registerNewTVar(TBoolean(id = id, groupId = groupId, initialValue = initialValue), initialValue)
 
-        override fun newTChar(id: String, initialValue: Char): TChar =
-            registerNewTVar(TChar(id = id, initialValue = initialValue), initialValue)
+        override fun newTChar(id: String, groupId: String, initialValue: Char): TChar =
+            registerNewTVar(TChar(id = id, groupId = groupId, initialValue = initialValue), initialValue)
 
-        override fun newTString(id: String, initialValue: String): TString =
-            registerNewTVar(TString(id = id, initialValue = initialValue), initialValue)
+        override fun newTString(id: String, groupId: String, initialValue: String): TString =
+            registerNewTVar(TString(id = id, groupId = groupId, initialValue = initialValue), initialValue)
 
         override fun <T> newTSerializable(
             id: String,
+            groupId: String,
             initialValue: T,
             serializer: KSerializer<T>,
         ): TSerializable<T> = registerNewTVar(
-            TSerializable(id = id, initialValue = initialValue, serializer = serializer),
+            TSerializable(id = id, groupId = groupId, initialValue = initialValue, serializer = serializer),
             initialValue,
         )
 
-        override fun getTByte(id: String): TByte? = getTVar(id)
+        override fun getTByte(id: String, groupId: String): TByte? = getTVar(id, groupId)
 
-        override fun getTShort(id: String): TShort? = getTVar(id)
+        override fun getTShort(id: String, groupId: String): TShort? = getTVar(id, groupId)
 
-        override fun getTInt(id: String): TInt? = getTVar(id)
+        override fun getTInt(id: String, groupId: String): TInt? = getTVar(id, groupId)
 
-        override fun getTLong(id: String): TLong? = getTVar(id)
+        override fun getTLong(id: String, groupId: String): TLong? = getTVar(id, groupId)
 
-        override fun getTFloat(id: String): TFloat? = getTVar(id)
+        override fun getTFloat(id: String, groupId: String): TFloat? = getTVar(id, groupId)
 
-        override fun getTDouble(id: String): TDouble? = getTVar(id)
+        override fun getTDouble(id: String, groupId: String): TDouble? = getTVar(id, groupId)
 
-        override fun getTBoolean(id: String): TBoolean? = getTVar(id)
+        override fun getTBoolean(id: String, groupId: String): TBoolean? = getTVar(id, groupId)
 
-        override fun getTChar(id: String): TChar? = getTVar(id)
+        override fun getTChar(id: String, groupId: String): TChar? = getTVar(id, groupId)
 
-        override fun getTString(id: String): TString? = getTVar(id)
+        override fun getTString(id: String, groupId: String): TString? = getTVar(id, groupId)
 
         @Suppress("UNCHECKED_CAST")
         override fun <T> getTSerializable(
             id: String,
+            groupId: String,
             serializer: KSerializer<T>,
         ): TSerializable<T>? {
-            val local = findLocalTVar(id)
+            requireKnownGroupId(groupId)
+            val local = findLocalTVar(id, groupId)
             if (local != null) {
                 val typed = requireNotNull(local as? TSerializable<*>) {
                     "TVar '$id' is ${local::class.simpleName}, expected TSerializable"
@@ -256,7 +279,7 @@ internal class StmEngineImpl(
                 }
                 return typed as TSerializable<T>
             }
-            return when (val committed = tVars[id]) {
+            return when (val committed = tVars[TVarKey(groupId = groupId, id = id)]) {
                 null -> null
                 is TSerializedPlaceholder -> committed.getOrCreateTyped(serializer)
                 is TSerializable<*> -> {
@@ -304,7 +327,7 @@ internal class StmEngineImpl(
         fun validate(): Boolean =
             accessMap.all { (tv, entry) ->
                 when (val initial = entry.initialVal) {
-                    is Entry.Value.NoValue -> tVars[tv.id] == null
+                    is Entry.Value.NoValue -> tVars[TVarKey(groupId = tv.groupId, id = tv.id)] == null
                     is Entry.Value.WithValue -> tv.state._value === initial.value
                 }
             }
@@ -374,17 +397,18 @@ internal class StmEngineImpl(
         }
 
         private suspend fun proposeCommit(accessMap: Map<TVar<Any?>, Entry<*>>): CompletableDeferred<Boolean> {
-            val createdTVars = mutableMapOf<String, TVar<*>>()
+            val createdTVars = mutableMapOf<TVarKey, TVar<*>>()
             val serializableAccessMap = accessMap.entries.associate { (tv, entry) ->
                 val initialValue = when (entry.initialVal) {
                     is Entry.Value.NoValue -> {
-                        createdTVars[tv.id] = tv
+                        createdTVars[TVarKey(groupId = tv.groupId, id = tv.id)] = tv
                         null
                     }
 
                     is Entry.Value.WithValue -> entry.getInitialStmValue()
                 }
                 tv.id to TransactionAccessEntry(
+                    groupId = tv.groupId,
                     initialValue = initialValue,
                     newValue = entry.getUpdatedStmValue(),
                 )
@@ -408,8 +432,13 @@ internal class StmEngineImpl(
         }
     }
 
+    private data class TVarKey(
+        val groupId: String,
+        val id: String,
+    )
+
     private data class ValidatedCommitEntry(
-        val varId: String,
+        val key: TVarKey,
         val existingVar: TVar<*>?,
         val entry: TransactionAccessEntry,
     )
