@@ -185,7 +185,7 @@ class RatisRaftServer(
         }
 
         reply.exception?.let { throw it }
-        if (!reply.isSuccess) return false
+        check(reply.isSuccess) { "Raft commit proposal failed for transaction $transactionId" }
         val content = reply.message.content
         return !content.isEmpty && content.byteAt(0) == 1.toByte()
     }

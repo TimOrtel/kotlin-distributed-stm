@@ -6,6 +6,8 @@ import io.github.timortel.stm.internal.Waiter
 import io.github.timortel.stm.internal.state
 import io.github.timortel.stm.raft.StmValue
 import io.github.timortel.stm.raft.TransactionAccessEntry
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.KSerializer
 import java.util.*
@@ -22,14 +24,33 @@ internal class StmEngineImpl(
 
     private val tVars = ConcurrentHashMap<String, TVar<*>>()
     private val pendingCreatedTVars = ConcurrentHashMap<UUID, Map<String, TVar<*>>>()
+    private val pendingCommits = ConcurrentHashMap<UUID, CompletableDeferred<Boolean>>()
 
     override suspend fun <A> atomically(
         transactionId: UUID,
         f: Stm.() -> A,
-    ): A = STMTransaction(transactionId).proposeCommit(f)
+    ): A = STMTransaction(transactionId).commit(f)
+
+    override fun applyCommit(
+        transactionId: UUID,
+        accessMap: Map<String, TransactionAccessEntry>,
+    ): Boolean {
+        return try {
+            val committed = applyCommitInternal(transactionId, accessMap)
+            if (!committed) {
+                pendingCreatedTVars.remove(transactionId)
+            }
+            pendingCommits.remove(transactionId)?.complete(committed)
+            committed
+        } catch (t: Throwable) {
+            pendingCreatedTVars.remove(transactionId)
+            pendingCommits.remove(transactionId)?.completeExceptionally(t)
+            throw t
+        }
+    }
 
     @Suppress("UNCHECKED_CAST")
-    override fun applyCommit(
+    private fun applyCommitInternal(
         transactionId: UUID,
         accessMap: Map<String, TransactionAccessEntry>,
     ): Boolean {
@@ -296,46 +317,63 @@ internal class StmEngineImpl(
 
         override fun getCont(): Continuation<Unit>? = cont.getAndSet(null)
 
-        suspend fun <A> proposeCommit(f: Stm.() -> A): A {
-            loop@ while (true) {
+        suspend fun <A> commit(f: Stm.() -> A): A {
+            while (true) {
                 val frame = StmFrame()
-                try {
-                    val res = frame.f()
-
-                    if (frame.validate()) {
-                        if (frame.accessMap.isEmpty() || proposeToLeader(frame.accessMap)) {
-                            return res
-                        }
-                    }
+                val res = try {
+                    frame.f()
                 } catch (_: RetryException) {
-                    val committedReads = frame.accessMap.mapNotNull { (tv, entry) ->
-                        val initial = entry.initialVal
-                        if (initial is Entry.Value.WithValue) tv to initial.value else null
-                    }
-                    if (committedReads.isEmpty()) throw BlockedIndefinitely()
-
-                    val registered = mutableListOf<TVar<Any?>>()
-                    try {
-                        suspendCancellableCoroutine susp@{ k ->
-                            cont.set(k)
-
-                            committedReads
-                                .forEach { (tv, initialValue) ->
-                                    if (tv.state.registerWaiting(this, initialValue)) registered.add(tv)
-                                    else return@susp
-                                }
-                        }
-                    } finally {
-                        cont.set(null)
-                        registered.forEach { it.state.removeWaiting(this) }
-                    }
+                    awaitRetry(frame)
+                    continue
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Throwable) {
                     if (frame.validate()) throw e
+                    continue
+                }
+
+                if (!frame.validate()) continue
+                if (frame.accessMap.isEmpty()) return res
+
+                val commitDeferred = proposeCommit(frame.accessMap)
+                val committed = try {
+                    commitDeferred.await()
+                } catch (t: Throwable) {
+                    pendingCommits.remove(id, commitDeferred)
+                    pendingCreatedTVars.remove(id)
+                    throw t
+                }
+                if (committed) {
+                    return res
                 }
             }
         }
 
-        private suspend fun proposeToLeader(accessMap: Map<TVar<Any?>, Entry<*>>): Boolean {
+        private suspend fun awaitRetry(frame: StmFrame) {
+            val committedReads = frame.accessMap.mapNotNull { (tv, entry) ->
+                val initial = entry.initialVal
+                if (initial is Entry.Value.WithValue) tv to initial.value else null
+            }
+            if (committedReads.isEmpty()) throw BlockedIndefinitely()
+
+            val registered = mutableListOf<TVar<Any?>>()
+            try {
+                suspendCancellableCoroutine susp@{ k ->
+                    cont.set(k)
+
+                    committedReads
+                        .forEach { (tv, initialValue) ->
+                            if (tv.state.registerWaiting(this, initialValue)) registered.add(tv)
+                            else return@susp
+                        }
+                }
+            } finally {
+                cont.set(null)
+                registered.forEach { it.state.removeWaiting(this) }
+            }
+        }
+
+        private suspend fun proposeCommit(accessMap: Map<TVar<Any?>, Entry<*>>): CompletableDeferred<Boolean> {
             val createdTVars = mutableMapOf<String, TVar<*>>()
             val serializableAccessMap = accessMap.entries.associate { (tv, entry) ->
                 val initialValue = when (entry.initialVal) {
@@ -352,19 +390,21 @@ internal class StmEngineImpl(
                 )
             }
 
+            val commitDeferred = CompletableDeferred<Boolean>()
+            require(pendingCommits.putIfAbsent(id, commitDeferred) == null) {
+                "Transaction $id is already in progress"
+            }
             if (createdTVars.isNotEmpty()) {
                 pendingCreatedTVars[id] = createdTVars
             }
-            val committed = try {
+            try {
                 forwardCommitToLeader(id, serializableAccessMap)
             } catch (t: Throwable) {
+                pendingCommits.remove(id, commitDeferred)
                 pendingCreatedTVars.remove(id)
                 throw t
             }
-            if (!committed) {
-                pendingCreatedTVars.remove(id)
-            }
-            return committed
+            return commitDeferred
         }
     }
 

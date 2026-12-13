@@ -223,6 +223,55 @@ class StmTest {
     }
 
     @Test
+    fun `commit awaits applyCommit and retries when applyCommit rejects`() = runBlocking {
+        val proposals = Channel<Pair<UUID, Map<String, TransactionAccessEntry>>>(Channel.UNLIMITED)
+        val engine = StmEngineImpl { transactionId, accessMap ->
+            proposals.send(transactionId to accessMap)
+            true
+        }
+
+        // Seed an initial TVar asynchronously through applyCommit
+        val initDeferred = async(Dispatchers.Default) {
+            engine.atomically { newTInt("counter-async", 1) }
+        }
+        val (initTxId, initAccessMap) = proposals.receive()
+        assertFalse(initDeferred.isCompleted)
+        assertTrue(engine.applyCommit(initTxId, initAccessMap))
+        val counter = initDeferred.await()
+
+        // Propose an increment that is rejected on first applyCommit due to a concurrent update, then retried
+        var attempts = 0
+        val txDeferred = async(Dispatchers.Default) {
+            engine.atomically {
+                attempts++
+                val next = counter.read() + 5
+                counter.write(next)
+                next
+            }
+        }
+
+        val (firstTxId, firstAccessMap) = proposals.receive()
+        assertFalse(txDeferred.isCompleted)
+
+        // Simulate another transaction modifying counter first so firstTxId is rejected by applyCommit
+        assertTrue(
+            engine.applyCommit(
+                transactionId = UUID.randomUUID(),
+                accessMap = mapOf(
+                    "counter-async" to TransactionAccessEntry(StmValue.IntValue(1), StmValue.IntValue(10)),
+                ),
+            ),
+        )
+        assertFalse(engine.applyCommit(firstTxId, firstAccessMap))
+
+        val (secondTxId, secondAccessMap) = proposals.receive()
+        assertTrue(engine.applyCommit(secondTxId, secondAccessMap))
+
+        assertEquals(15, txDeferred.await())
+        assertEquals(2, attempts)
+    }
+
+    @Test
     fun `forwardCommitToLeader accepts transaction id and variable access map`() = withTestServer { server ->
         server.atomically { newTInt("counter", 0) }
         val txId = UUID.randomUUID()
