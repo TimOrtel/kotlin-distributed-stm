@@ -29,5 +29,13 @@ abstract class RaftServer {
         transactionId: UUID,
         accessMap: Map<String, TransactionAccessEntry>,
     ) {
+        val groupIds = accessMap.values.map { it.groupId }
+        if (groupIds.size == 1) {
+            val groupId = groupIds.single()
+            val group = requireNotNull(getRaftGroup(groupId)) { "Unknown RaftGroup '$groupId'" }
+            group.forwardCommitToLeader(transactionId, accessMap)
+        } else {
+
+        }
     }
 }

@@ -143,12 +143,10 @@ class StmTest {
             groups.forEach { it.stopGroup() }
         }
 
-        override suspend fun forwardCommit(
+        suspend fun invokeForwardCommit(
             transactionId: UUID,
             accessMap: Map<String, TransactionAccessEntry>,
-        ) {
-            defaultGroup.forwardCommitToLeader(transactionId, accessMap)
-        }
+        ) = forwardCommit(transactionId, accessMap)
     }
 
     private fun withTestServer(block: suspend (TestRaftServer) -> Unit) {
@@ -765,12 +763,15 @@ class StmTest {
 
             server.atomically {
                 assertEquals(null, getTInt("only-alpha", "beta"))
-                assertEquals(100, getTInt("shared-counter", "alpha")?.read())
                 assertEquals(200, getTInt("shared-counter", "beta")?.read())
-                assertEquals("a-label", getTString("shared-label", "alpha")?.read())
                 assertEquals("b-label", getTString("shared-label", "beta")?.read())
-                assertEquals(1, getTSerializable<AccountState>("shared-account", "alpha")?.read()?.balance)
                 assertEquals(2, getTSerializable<AccountState>("shared-account", "beta")?.read()?.balance)
+            }
+
+            server.atomically {
+                assertEquals(100, getTInt("shared-counter", "alpha")?.read())
+                assertEquals("a-label", getTString("shared-label", "alpha")?.read())
+                assertEquals(1, getTSerializable<AccountState>("shared-account", "alpha")?.read()?.balance)
             }
 
             assertFailsWith<IllegalArgumentException> {
@@ -786,4 +787,43 @@ class StmTest {
             server.stop()
         }
     }
+
+    @Test
+    fun `forwardCommit forwards single-group commits to that group and leaves multi-group commits unforwarded`(): Unit =
+        runBlocking {
+            val peer1 = RaftPeer(RaftPeerId("n1"), "127.0.0.1", 6000)
+            val server = TestRaftServer(
+                id = peer1.id,
+                groupConfigs = listOf(
+                    RaftGroupConfig("alpha", listOf(peer1)),
+                    RaftGroupConfig("beta", listOf(peer1)),
+                ),
+            )
+            server.start()
+            try {
+                val alpha = server.getRaftGroup("alpha") as TestRaftServer.TestRaftGroup
+                val beta = server.getRaftGroup("beta") as TestRaftServer.TestRaftGroup
+
+                server.atomically {
+                    newTInt("beta-only", "beta", 42)
+                }
+                assertEquals(0, alpha.forwardedCommits.size)
+                assertEquals(1, beta.forwardedCommits.size)
+                assertEquals(42, server.atomically { getTInt("beta-only", "beta")!!.read() })
+                assertEquals(0, alpha.forwardedCommits.size)
+                assertEquals(2, beta.forwardedCommits.size)
+
+                server.invokeForwardCommit(
+                    transactionId = UUID.randomUUID(),
+                    accessMap = mapOf(
+                        "alpha-var" to TransactionAccessEntry("alpha", null, StmValue.IntValue(1)),
+                        "beta-var" to TransactionAccessEntry("beta", null, StmValue.IntValue(2)),
+                    ),
+                )
+                assertEquals(0, alpha.forwardedCommits.size)
+                assertEquals(2, beta.forwardedCommits.size)
+            } finally {
+                server.stop()
+            }
+        }
 }
